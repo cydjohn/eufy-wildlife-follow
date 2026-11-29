@@ -78,6 +78,8 @@ Then work through these steps with one-off containers (`docker compose run --rm 
 
 While `WILDLIFE_ENABLED=0`, the `run` action refuses to start. Use one-off `run --rm` containers until step 5.
 
+To be told when it stops working, set `WILDLIFE_HEARTBEAT_URL` to a [Healthchecks.io](https://healthchecks.io) check (period 5 min, grace 10 min). The alert then also fires when the host is down or offline, not only when the bridge fails.
+
 Watch it with `docker compose logs -f wildlife-follow`. Every line is a JSON event, such as `animal_observed`, `follow_step`, `follow_step_measured`, `target_lost` and `session_complete`.
 
 ## Commands
@@ -115,6 +117,8 @@ All settings live in `.env`; see [`.env.example`](.env.example). The ones you ar
 | `WILDLIFE_MIN_BATTERY` | `25` | skip sessions below this battery % |
 | `WILDLIFE_MAX_NET_STEPS` | `5` | furthest pan from the start view |
 | `WILDLIFE_PAN_STEP` | built in for S340 | measured pan step (fraction of image width) from `ptz-probe`; required to follow with any other model |
+| `WILDLIFE_HEARTBEAT_URL` | off | pinged every 5 min while connected to eufy-security-ws (dead-man's switch, e.g. Healthchecks.io) |
+| `WILDLIFE_HEARTBEAT_FAIL_URL` | off | hit once after 10 min without a connection, so the alert does not wait for the grace period |
 
 ## Privacy and safety
 

@@ -125,6 +125,11 @@ class Config:
     max_steps: int = 16           # forward follow steps per session (StepPolicy.max_steps)
     max_net_steps: int = 5        # furthest excursion from the start view, per axis
     stop_confirm_seconds: float = 5  # how long to wait for an acknowledged stop to show as stopped
+    # Dead-man's-switch heartbeat (health.py); empty URL = off. URLs are secrets and never logged.
+    heartbeat_url: str = ""
+    heartbeat_fail_url: str = ""
+    heartbeat_seconds: float = 300
+    heartbeat_fail_seconds: float = 600
 
     @classmethod
     def from_env(cls, require_serial=True):
@@ -159,6 +164,13 @@ class Config:
             if not math.isfinite(parsed) or not 0 <= parsed <= 300:
                 raise ValueError("Invalid night_hold_seconds")
             config.night_hold_seconds = parsed
+        for field in ("heartbeat_url", "heartbeat_fail_url"):
+            value = os.environ.get("WILDLIFE_" + field.upper(), "").strip()
+            if value and (not value.startswith("https://") or len(value) > 512 or any(c.isspace() for c in value)):
+                raise ValueError(f"WILDLIFE_{field.upper()} must be an https:// URL")
+            setattr(config, field, value)
+        if config.heartbeat_fail_url and not config.heartbeat_url:
+            raise ValueError("WILDLIFE_HEARTBEAT_FAIL_URL needs WILDLIFE_HEARTBEAT_URL")
         pan = os.environ.get("WILDLIFE_PAN_STEP")
         if pan is not None:
             parsed = float(pan)

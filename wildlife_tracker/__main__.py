@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .core import CONTEXT_EVENTS, Config, Journal, Marker, ProtocolError, RunLock, connect, guarded_start, guarded_stop, log, metadata_summary, reconcile, status, trigger_context, wake_event
 from .vision import MEGADETECTOR_CLASSES, Decoder, Detector, PROMPTS, model_labels
+from .health import Heartbeat
 from .tracking import AnimalTracker
 from .ptz import StepPlanner, StepPolicy
 from .follow import FollowController, follow_available
@@ -364,10 +365,12 @@ async def run(config, action, capture_seconds=30, show_serials=False):
 async def _run(config, action, capture_seconds, show_serials, models):
     marker = Marker(config.data_dir)
     journal = Journal(config.data_dir)
+    heartbeat = Heartbeat(config) if action == "run" and config.heartbeat_url else None
     backoff = 1.0
     while True:
         client = None
         connected_at = None
+        alive_task = None
         try:
             client = await connect(config)
             connected_at = time.monotonic()
@@ -427,6 +430,8 @@ async def _run(config, action, capture_seconds, show_serials, models):
                 await models.acquire()  # Cold load once, before the first event, not inside a session.
             unavailable = follow_available(client, config)
             log("follow_mode", enabled=config.follow, available=unavailable is None, reason=unavailable)
+            if heartbeat:
+                alive_task = asyncio.create_task(heartbeat.alive(client))
             # One session at a time. Events accumulated during a session are stale and discarded.
             while True:
                 event_task = asyncio.create_task(client.events.get())
@@ -491,11 +496,16 @@ async def _run(config, action, capture_seconds, show_serials, models):
             log("connection_failure", error=type(error).__name__)
             if action != "run":
                 raise
+            if heartbeat:
+                await heartbeat.link_failed()
             if connected_at is not None and time.monotonic() - connected_at >= 60:
                 backoff = 1.0
             await asyncio.sleep(min(backoff, 30) + random.random() * .5)
             backoff = min(backoff * 2, 30)
         finally:
+            if alive_task:
+                alive_task.cancel()
+                await asyncio.gather(alive_task, return_exceptions=True)
             if client:
                 await client.close()
         if action != "run":
