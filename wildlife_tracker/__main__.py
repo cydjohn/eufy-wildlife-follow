@@ -82,6 +82,8 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
     camera_summary = {"known_frames": 0, "unknown_frames": 0, "moving_frames": 0, "max_shift": 0.0}
     previous_moving = None
     night = False
+    stream_end = None
+    client.last_stream = None
     try:
         if marker.exists():
             await reconcile(client, marker, config.serial)
@@ -186,6 +188,7 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                 if extended and time.monotonic() - started > limit:
                     # Past the normal session length the stream only stays for the recording; end quietly.
                     log("night_hold", ended="video_stopped")
+                    stream_end = "video_stopped"
                     break
                 raise
             if frame is None:
@@ -284,6 +287,7 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                 # Video stopped arriving: the hold has nothing left to protect; stop normally.
                 ended = "video_stopped"
             log("night_hold", seconds=round(time.monotonic() - held, 1), ended=ended)
+            stream_end = stream_end or ended
         return {"frames": frame_count, "inferences": inference_count, "detections": detection_count, "skipped": False,
                 "night": night,
                 "labels": labels, "camera_motion": camera_summary if detector else None,
@@ -299,6 +303,10 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
         log("stream_diagnostic", phase=phase, frames=frame_count, inferences=inference_count,
             elapsed_seconds=round(time.monotonic() - began, 3), timings=timings,
             stream_signals=client.stream_signals, dropped_video_chunks=client.video_dropped)
+        # Kept in the durable journal: container logs rotate away within hours during an event flood.
+        client.last_stream = {"phase": phase, "elapsed_seconds": round(time.monotonic() - began, 1),
+                              **{k: v for k, v in timings.items() if k != "model_start_seconds"},
+                              "ended": stream_end, "signals": dict(client.stream_signals)}
         client.video_enabled = False
         if feed_task:
             feed_task.cancel()
@@ -343,14 +351,37 @@ class WarmModel:
             self.detector = None
 
 
-async def power_state(client, serial):
-    """Battery percent and raw charging status; None when unavailable (never blocks a session)."""
+DEVICE_STATUS = {"battery": "battery", "charging_status": "chargingStatus",
+                 "battery_temperature": "batteryTemperature", "wifi_rssi": "wifiRssi",
+                 "wifi_signal_level": "wifiSignalLevel"}
+
+
+async def device_state(client, serial):
+    """Battery, charging, battery temperature and Wi-Fi signal from the bridge's cached properties
+    (no camera wake-up); None for any value the camera does not report."""
     values = (await client.command("device.get_properties", serialNumber=serial)).get("properties") or {}
     def number(key):
         raw = values.get(key)
         raw = raw.get("value") if isinstance(raw, dict) else raw
         return raw if isinstance(raw, (int, float)) and not isinstance(raw, bool) else None
-    return {"battery": number("battery"), "charging_status": number("chargingStatus")}
+    return {name: number(key) for name, key in DEVICE_STATUS.items()}
+
+
+async def status_log(client, config, journal, last):
+    """Sample the device status every config.status_seconds into status.jsonl, only when it changed.
+
+    2026-12-06: both cameras' streams failed in the morning and nothing recorded their battery,
+    temperature or signal at the time. `last` survives reconnects so restarts do not duplicate.
+    """
+    while True:
+        try:
+            current = await device_state(client, config.serial)
+        except Exception as error:  # never affects the observer
+            current = {"error": type(error).__name__}
+        if current != last.get("value"):
+            journal.write("device_status", **current)
+            last["value"] = current
+        await asyncio.sleep(config.status_seconds)
 
 
 async def run(config, action, capture_seconds=30, show_serials=False):
@@ -365,12 +396,14 @@ async def run(config, action, capture_seconds=30, show_serials=False):
 async def _run(config, action, capture_seconds, show_serials, models):
     marker = Marker(config.data_dir)
     journal = Journal(config.data_dir)
+    status_journal = Journal(config.data_dir, name="status.jsonl")
+    last_status = {}
     heartbeat = Heartbeat(config) if action == "run" and config.heartbeat_url else None
     backoff = 1.0
     while True:
         client = None
         connected_at = None
-        alive_task = None
+        alive_task = status_task = None
         try:
             client = await connect(config)
             connected_at = time.monotonic()
@@ -432,6 +465,8 @@ async def _run(config, action, capture_seconds, show_serials, models):
             log("follow_mode", enabled=config.follow, available=unavailable is None, reason=unavailable)
             if heartbeat:
                 alive_task = asyncio.create_task(heartbeat.alive(client))
+            if action == "run":
+                status_task = asyncio.create_task(status_log(client, config, status_journal, last_status))
             # One session at a time. Events accumulated during a session are stale and discarded.
             while True:
                 event_task = asyncio.create_task(client.events.get())
@@ -458,12 +493,13 @@ async def _run(config, action, capture_seconds, show_serials, models):
                     log("wake_blocked_uncertain_ownership")
                     continue
                 triggered = time.monotonic()
-                power = await power_state(client, config.serial)
-                if power["battery"] is not None and power["battery"] < config.min_battery:
+                device = await device_state(client, config.serial)
+                if device["battery"] is not None and device["battery"] < config.min_battery:
                     # Battery/solar camera: every session is an extra live stream.
-                    log("session_skipped_low_battery", minimum=config.min_battery, **power)
-                    journal.write("session_skipped_low_battery", minimum=config.min_battery, **power)
+                    log("session_skipped_low_battery", minimum=config.min_battery, **device)
+                    journal.write("session_skipped_low_battery", minimum=config.min_battery, **device)
                     continue
+                client.last_stream = None
                 log("state", value="TRIGGERED")
                 try:
                     log("state", value="OBSERVING")
@@ -472,13 +508,14 @@ async def _run(config, action, capture_seconds, show_serials, models):
                     outcome = await collect_stream(client, config, detector=detector, keep_detector=models is not None,
                                                    follow=follow)
                     trigger = trigger_context(client.device_events, triggered - 5)
-                    log("session_complete", **outcome, trigger=trigger, power=power, warm_model=models is not None)
+                    log("session_complete", **outcome, trigger=trigger, device=device, warm_model=models is not None)
                     journal.write("session_complete", started=round(time.time() - (time.monotonic() - triggered), 3),
-                                  **outcome, trigger=trigger, power=power)
+                                  **outcome, trigger=trigger, device=device, stream=client.last_stream)
                 except Exception as error:
                     log("session_failed", error=type(error).__name__)
                     journal.write("session_failed", error=type(error).__name__,
-                                  started=round(time.time() - (time.monotonic() - triggered), 3), power=power)
+                                  started=round(time.time() - (time.monotonic() - triggered), 3), device=device,
+                                  stream=getattr(client, "last_stream", None))
                     if models:
                         models.close()  # A fresh worker is loaded at the next acquire.
                 while not client.events.empty():
@@ -503,9 +540,10 @@ async def _run(config, action, capture_seconds, show_serials, models):
             await asyncio.sleep(min(backoff, 30) + random.random() * .5)
             backoff = min(backoff * 2, 30)
         finally:
-            if alive_task:
-                alive_task.cancel()
-                await asyncio.gather(alive_task, return_exceptions=True)
+            for task in (alive_task, status_task):
+                if task:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             if client:
                 await client.close()
         if action != "run":

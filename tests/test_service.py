@@ -107,7 +107,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(worker.closed)  # run() closes the warm worker on exit
         self.assertEqual(self.count(calls, "model_ready_warm"), 1)
         completes = [c.kwargs for c in calls if c.args[0] == "session_complete"]
-        self.assertTrue(all(c["warm_model"] and c["power"] == {"battery": None, "charging_status": None} for c in completes))
+        self.assertTrue(all(c["warm_model"] and c["device"] == dict.fromkeys(("battery", "charging_status", "battery_temperature", "wifi_rssi", "wifi_signal_level")) for c in completes))
         self.assertEqual(self.ws.commands.count("device.start_livestream"), 2)
         self.assertFalse(self.ws.stream)
         self.assertFalse(self.marker.exists())
@@ -125,6 +125,31 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(entry["inferences"], 0)
             self.assertIn("trigger", entry)
             self.assertNotIn("selected123", json.dumps(entry))  # never the serial
+            # How the stream went, kept past log rotation (2026-12-06 morning failures had no record).
+            self.assertGreater(entry["stream"]["first_video_seconds"], 0)
+            self.assertIn("phase", entry["stream"])
+            self.assertIn("wifi_rssi", entry["device"])
+
+    async def test_device_status_is_journaled_only_when_it_changes(self):
+        from wildlife_tracker.__main__ import status_log
+        journal = Journal(self.config.data_dir, name="status.jsonl")
+        self.config.status_seconds = .05
+        self.ws.battery = 60
+        last = {}
+        task = asyncio.create_task(status_log(self.client, self.config, journal, last))
+        await asyncio.sleep(.2)
+        self.ws.battery = 59
+        await asyncio.sleep(.2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        # A reconnect starts a new sampler with the same memory: no duplicate line.
+        task = asyncio.create_task(status_log(self.client, self.config, journal, last))
+        await asyncio.sleep(.1)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        lines = [json.loads(l) for l in (self.config.data_dir / "status.jsonl").read_text().splitlines()]
+        self.assertEqual([(l["kind"], l["battery"]) for l in lines], [("device_status", 60), ("device_status", 59)])
+        self.assertNotIn("selected123", json.dumps(lines))
 
     def test_journal_rotates_and_never_raises(self):
         journal = Journal(self.config.data_dir, limit=200)
@@ -191,7 +216,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.ws.battery = 80
         calls = await self.serve(1)
         self.assertEqual(self.count(calls, "session_complete"), 1)
-        self.assertEqual([c.kwargs for c in calls if c.args[0] == "session_complete"][0]["power"]["battery"], 80)
+        self.assertEqual([c.kwargs for c in calls if c.args[0] == "session_complete"][0]["device"]["battery"], 80)
 
     async def test_failed_session_replaces_warm_worker(self):
         first = [True]

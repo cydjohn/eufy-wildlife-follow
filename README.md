@@ -84,6 +84,8 @@ To be told when it stops working, set `WILDLIFE_HEARTBEAT_URL` to a [Healthcheck
 
 Watch it with `docker compose logs -f wildlife-follow`. Every line is a JSON event, such as `animal_observed`, `follow_step`, `follow_step_measured`, `target_lost` and `session_complete`.
 
+Container logs rotate. Two files in the data directory are kept: `sessions.jsonl` has one line per session (result, follow summary, how the stream started and ended, and the camera's battery and Wi-Fi signal at the time), and `status.jsonl` samples battery, charging, battery temperature and Wi-Fi signal hourly, writing a line only when something changed. Neither contains serials or images.
+
 ## Commands
 
 | Action | What it does | Talks to the camera? |

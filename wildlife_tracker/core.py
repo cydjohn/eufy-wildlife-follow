@@ -43,15 +43,15 @@ class Journal:
     One JSON line per session (fixed, allowlisted fields only — never images, serials or raw
     payloads). Rotates to `sessions.jsonl.1` past `limit` bytes, keeping one old file.
     """
-    def __init__(self, directory, limit=2_000_000):
-        self.path = Path(directory) / "sessions.jsonl"
+    def __init__(self, directory, limit=2_000_000, name="sessions.jsonl"):
+        self.path = Path(directory) / name
         self.limit = limit
 
     def write(self, kind, **fields):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.path.exists() and self.path.stat().st_size > self.limit:
-                os.replace(self.path, self.path.with_suffix(".jsonl.1"))
+                os.replace(self.path, self.path.with_name(self.path.name + ".1"))
             with self.path.open("a") as file:
                 file.write(json.dumps({"time": round(time.time(), 3), "kind": kind, **fields},
                                       separators=(",", ":")) + "\n")
@@ -129,6 +129,7 @@ class Config:
     # watching for the stream to come up late and stop it. eufy-security-client holds P2P commands until
     # the station connects and drops them only after 120 s (maxAgeing), so a start can run that late.
     late_start_seconds: float = 125
+    status_seconds: float = 3600  # device status sample interval (status.jsonl, written only on change)
     # Dead-man's-switch heartbeat (health.py); empty URL = off. URLs are secrets and never logged.
     heartbeat_url: str = ""
     heartbeat_fail_url: str = ""
