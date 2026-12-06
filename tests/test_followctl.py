@@ -14,10 +14,12 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import test_observer as fixtures
 import test_probe as scene_fixtures
 from wildlife_tracker.__main__ import collect_stream
 from wildlife_tracker.core import Config, EufySocket, Marker
 from wildlife_tracker.follow import FollowController, Ledger, follow_available, ledger_clear
+from wildlife_tracker.tracking import AnimalTracker
 from wildlife_tracker.vision import HEIGHT, WIDTH
 
 STEP = 76  # ≈ 0.119 × 640, the measured pan step
@@ -76,6 +78,7 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.client = await EufySocket(self.ws, self.config).open()
         self.decoder = scene_fixtures.SceneDecoder(self.scene)
         self.ledger = Ledger(self.config.data_dir)
+        fixtures.standing_deer_may_be_followed(self)
 
     async def asyncTearDown(self):
         await self.client.close()
@@ -149,6 +152,24 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         result, _ = await self.session(world_view_x=.55)
         self.assertEqual(self.ws.directions, [])
         self.assertFalse(self.ledger.exists())
+        self.assert_stream_clean()
+
+    async def test_a_box_that_never_moves_never_turns_the_camera(self):
+        # 2026-11-30 23:20-23:35, E42 under infrared: fixed boxes scored "animal" 0.4-0.7 at the same
+        # spots took four steps away from home, and the failed step checks then locked following.
+        with patch("wildlife_tracker.__main__.AnimalTracker", AnimalTracker):  # the default policy
+            result, _ = await self.session(world_view_x=.72)
+        self.assertEqual(self.ws.directions, [])
+        self.assertEqual(result["follow"]["steps_sent"], 0)
+        self.assertFalse(self.ledger.exists())
+        self.assert_stream_clean()
+
+    async def test_a_walking_deer_is_followed_once_it_has_travelled(self):
+        def walk(detector):
+            detector.world_x += 6  # ≈0.009 of the width per frame, a slow walk to the right
+        with patch("wildlife_tracker.__main__.AnimalTracker", AnimalTracker):
+            result, _ = await self.session(world_view_x=.72, on_frame=walk)
+        self.assertEqual(self.ws.directions[:1], [2])
         self.assert_stream_clean()
 
     async def test_person_event_yields_control_to_native_tracking(self):

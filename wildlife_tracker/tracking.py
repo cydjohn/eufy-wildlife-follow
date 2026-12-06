@@ -45,13 +45,19 @@ class TrackingPolicy:
     # Off since MegaDetector: on 14 recorded clips all 15 such moves chased insects or rain near the
     # lens (2026-11-03/04 nights) and none was an animal; identity kept through pans was unchanged (22/34).
     motion_only_moves: bool = False
+    # Whether a model track must also have travelled minimum_travel (scene coordinates, so our own
+    # pans do not count) before the first step. 2026-11-30 E42 nights: 39 first steps went to boxes
+    # that never moved (≤0.005 over minutes) at four fixed spots, scored "animal" up to 0.72 under IR;
+    # on all recorded S340 follows the animal travelled ≥0.15 within the session.
+    require_travel: bool = True
 
     def __post_init__(self):
-        values = {k: v for k, v in vars(self).items() if k != "motion_only_moves"}
+        flags = ("motion_only_moves", "require_travel")
+        values = {k: v for k, v in vars(self).items() if k not in flags}
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0 for v in values.values()):
             raise ValueError("Tracking policy values must be positive and finite")
-        if not isinstance(self.motion_only_moves, bool):
-            raise ValueError("motion_only_moves must be boolean")
+        if not all(isinstance(getattr(self, k), bool) for k in flags):
+            raise ValueError("motion_only_moves and require_travel must be boolean")
         if (not isinstance(self.confirm_frames, int) or not isinstance(self.resume_frames, int)
                 or not isinstance(self.motion_confirm_frames, int) or self.motion_confirm_frames < self.confirm_frames
                 or self.minimum_travel >= .5 or self.motion_area_ratio < self.maximum_area_ratio
@@ -265,6 +271,9 @@ class AnimalTracker:
         if self.target["model_best"] < p.move_confidence and not moving_animal:
             # Neither a confident model detection nor a persistent, travelling moving region yet.
             return self._output("TRACKING", "awaiting_confident_detection")
+        if p.require_travel and travelled < p.minimum_travel:
+            # A confident box that has never moved (in scene coordinates) is not worth a step yet.
+            return self._output("TRACKING", "awaiting_travel")
         direction = tuple(self._axis(value - .5, prior) for value, prior in zip(center, self.axes))
         self.axes = direction
         if direction == (0, 0):

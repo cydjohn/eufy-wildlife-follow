@@ -13,7 +13,19 @@ sys.modules.setdefault("websockets", types.SimpleNamespace(connect=None))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from wildlife_tracker.core import Config, EufySocket, Marker, ProtocolError, guarded_start, guarded_stop, reconcile, wake_event
 from wildlife_tracker.__main__ import collect_stream, main, run, selected_device
+from wildlife_tracker.tracking import AnimalTracker, TrackingPolicy
 from wildlife_tracker.vision import Decoder, FRAME_BYTES, LABELS, PROMPTS, model_labels
+
+
+def standing_deer_may_be_followed(case):
+    """The synthetic deer in service tests stand still. Those tests pin session, stream and
+    follow mechanics, not TrackingPolicy.require_travel (tested in test_tracking)."""
+    def tracker():
+        return AnimalTracker(TrackingPolicy(require_travel=False))
+    for target in ("wildlife_tracker.__main__.AnimalTracker", "wildlife_tracker.replay.AnimalTracker"):
+        patcher = patch(target, tracker)
+        patcher.start()
+        case.addCleanup(patcher.stop)
 
 
 class FakeWS:
@@ -29,6 +41,8 @@ class FakeWS:
         self.battery = None
         self.stop_lag = 0        # seconds the stream still reports running after an acknowledged stop
         self.stops_at = None
+        self.start_delay = 0     # seconds before an acknowledged start shows as streaming (queued P2P start)
+        self.starts_at = None
 
     def __aiter__(self):
         return self
@@ -50,6 +64,8 @@ class FakeWS:
         if command == "start_listening":
             result = {"state": {"devices": ["selected123"], "stations": [], "driver": {"connected": True}}}
         if command == "device.is_livestreaming":
+            if self.starts_at is not None and asyncio.get_running_loop().time() >= self.starts_at:
+                self.stream, self.starts_at = True, None
             if self.stops_at is not None and asyncio.get_running_loop().time() >= self.stops_at:
                 self.stream, self.stops_at = False, None
             result = {"livestreaming": self.stream}
@@ -62,7 +78,9 @@ class FakeWS:
         if command == "device.get_commands":
             result = {"commands": ["startLivestream"]}
         if command == "device.start_livestream":
-            if self.start_ack is not False:
+            if self.start_ack is not False and self.start_delay:
+                self.starts_at = asyncio.get_running_loop().time() + self.start_delay
+            elif self.start_ack is not False:
                 self.stream = True
             if self.video_payload is not None and self.start_ack is not False:
                 self.incoming.put_nowait(json.dumps({"type": "event", "event": {"source": "device",
@@ -91,6 +109,7 @@ class ObserverTests(unittest.IsolatedAsyncioTestCase):
         self.ws = FakeWS()
         self.client = await EufySocket(self.ws, self.config).open()
         self.marker = Marker(self.config.data_dir)
+        standing_deer_may_be_followed(self)
 
     async def asyncTearDown(self):
         await self.client.close()
@@ -124,6 +143,52 @@ class ObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.marker.exists())
         self.assertIn(("stream_cleanup_uncertain", {"error": "still_streaming"}),
                       [(c.args[0], c.kwargs) for c in logged.call_args_list])
+
+    async def test_late_start_after_a_videoless_session_is_stopped(self):
+        # 2026-12-06 07:28 E42: the start was acknowledged, no video came, the first check saw no
+        # stream, and the queued start then streamed until 10:00.
+        self.ws.start_delay = .8
+        self.config.late_start_seconds = 3
+        token = await guarded_start(self.client, self.marker, self.config.serial)
+        self.assertFalse(self.ws.stream)
+        with patch("wildlife_tracker.core.log") as logged:
+            await guarded_stop(self.client, self.marker, self.config.serial, token)
+        self.assertEqual(self.ws.commands.count("device.stop_livestream"), 1)
+        self.assertFalse(self.ws.stream)
+        self.assertFalse(self.marker.exists())
+        kinds = [c.args[0] for c in logged.call_args_list]
+        self.assertIn("late_stream_detected", kinds)
+        self.assertIn(("owned_stream_cleaned", {"late_start": True}), [(c.args[0], c.kwargs) for c in logged.call_args_list])
+
+    async def test_videoless_start_that_never_comes_up_is_cleared_after_the_window(self):
+        self.ws.start_delay = 100
+        self.config.late_start_seconds = .6
+        token = await guarded_start(self.client, self.marker, self.config.serial)
+        began = asyncio.get_running_loop().time()
+        await guarded_stop(self.client, self.marker, self.config.serial, token)
+        self.assertGreaterEqual(asyncio.get_running_loop().time() - began, .4)  # watched, not cleared at once
+        self.assertFalse(self.marker.exists())
+        self.assertNotIn("device.stop_livestream", self.ws.commands)
+
+    async def test_session_with_video_is_cleared_without_waiting(self):
+        self.ws.video_payload = b"\x00\x00\x00\x01"
+        self.config.late_start_seconds = 30
+        token = await guarded_start(self.client, self.marker, self.config.serial)
+        await asyncio.wait_for(self.client.video.get(), 2)
+        began = asyncio.get_running_loop().time()
+        await guarded_stop(self.client, self.marker, self.config.serial, token)
+        self.assertLess(asyncio.get_running_loop().time() - began, 2)
+        self.assertFalse(self.marker.exists())
+
+    async def test_audio_chunks_are_dropped_before_the_event_queue(self):
+        for _ in range(100):
+            self.ws.incoming.put_nowait(json.dumps({"type": "event", "event": {"source": "device",
+                "serialNumber": "selected123", "event": "livestream audio data", "buffer": {"type": "Buffer", "data": [0]}}}))
+        self.ws.incoming.put_nowait(json.dumps({"type": "event", "event": {"source": "device",
+            "serialNumber": "selected123", "event": "motion detected", "state": True}}))
+        event = await asyncio.wait_for(self.client.events.get(), 2)
+        self.assertEqual(event["event"], "motion detected")
+        self.assertTrue(self.client.events.empty())
 
     async def test_existing_stream_never_stopped(self):
         self.ws.stream = True

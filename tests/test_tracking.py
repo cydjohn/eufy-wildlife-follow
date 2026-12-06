@@ -15,6 +15,8 @@ def animal(x=.8, y=.5, label="deer", score=.8, area=.1):
 
 class TrackingTests(unittest.TestCase):
     def tracker(self, **options):
+        # Most synthetic targets stand still; the travel rule has its own tests below.
+        options.setdefault("require_travel", False)
         return AnimalTracker(TrackingPolicy(smoothing=1, **options))
 
     def acquire(self, tracker, value=None):
@@ -22,6 +24,30 @@ class TrackingTests(unittest.TestCase):
         outputs = [tracker.update([value], t) for t in (0, .33, .66)]
         self.assertEqual([x["action"] for x in outputs[:2]], ["none", "none"])
         return outputs[-1]
+
+    def test_a_box_that_never_moves_never_turns_the_camera(self):
+        # 2026-11-30 E42 night: "animal" 0.67 at (0.56, 0.28), center within 0.003 for 125 frames.
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        jitter = (0, .002, -.001, .003, -.002)
+        decisions = [tracker.update([animal(.72 + jitter[i % 5], .3, "animal", .67)], i / 3) for i in range(120)]
+        self.assertFalse(any(d["action"] == "move" for d in decisions))
+        self.assertEqual(decisions[-1]["reason"], "awaiting_travel")
+        self.assertEqual(len({d["target_id"] for d in decisions}), 1)
+
+    def test_travel_since_acquisition_unlocks_the_first_step(self):
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        reasons = [tracker.update([animal(.72 + .01 * i)], i / 3)["reason"] for i in range(6)]
+        self.assertEqual(reasons[:5], ["confirming_target"] * 2 + ["awaiting_travel"] * 2 + ["target_off_center"])
+
+    def test_our_own_pan_is_not_travel(self):
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        still = {"shift": (0, 0), "moving": False}
+        for i in range(3):
+            tracker.update([animal(.8)], i / 3, camera=still)
+        # The view pans right by one step: the fixed object appears 0.12 further left.
+        tracker.update([animal(.68)], 1, camera={"shift": (-.12, 0), "moving": True})
+        decisions = [tracker.update([animal(.68)], 2 + i / 3, camera=still) for i in range(6)]
+        self.assertEqual({d["reason"] for d in decisions}, {"awaiting_travel"})
 
     def test_confirm_before_follow_and_finish_proposes_stop(self):
         tracker = self.tracker()

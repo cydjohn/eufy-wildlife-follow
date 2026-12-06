@@ -125,6 +125,10 @@ class Config:
     max_steps: int = 16           # forward follow steps per session (StepPolicy.max_steps)
     max_net_steps: int = 5        # furthest excursion from the start view, per axis
     stop_confirm_seconds: float = 5  # how long to wait for an acknowledged stop to show as stopped
+    # After an acknowledged start that never delivered video, how long (from the start command) to keep
+    # watching for the stream to come up late and stop it. eufy-security-client holds P2P commands until
+    # the station connects and drops them only after 120 s (maxAgeing), so a start can run that late.
+    late_start_seconds: float = 125
     # Dead-man's-switch heartbeat (health.py); empty URL = off. URLs are secrets and never logged.
     heartbeat_url: str = ""
     heartbeat_fail_url: str = ""
@@ -258,6 +262,8 @@ class EufySocket:
         self.state = None
         self.closed = False
         self.video_dropped = 0
+        self.video_chunks = 0      # chunks received for the selected camera since the last start
+        self.start_sent_at = None  # monotonic time of the last start command
         self.video_enabled = False
         self.stream_signals = {}
         self.device_events = deque(maxlen=64)  # (monotonic, name) of selected-device state=true events
@@ -300,10 +306,14 @@ class EufySocket:
                         and event.get("event") in {"livestream started", "livestream stopped"}):
                     name = event["event"]
                     self.stream_signals[name] = self.stream_signals.get(name, 0) + 1
+                if event.get("source") == "device" and event.get("event") == "livestream audio data":
+                    # Unused. 2026-12-06: ~15 per second for 2.5 h filled the event queue and the logs.
+                    continue
                 if event.get("source") == "device" and event.get("event") == "livestream video data":
                     if self.video_enabled and event.get("serialNumber") == self.config.serial:
                         try:
                             chunk = decode_chunk(event.get("buffer"))
+                            self.video_chunks += 1
                             if self.video.full():
                                 self.video.get_nowait()
                                 self.video_dropped += 1
@@ -420,6 +430,7 @@ async def guarded_start(client, marker, serial):
     client.clear_video()
     client.stream_signals.clear()
     client.video_enabled = True
+    client.video_chunks = 0
     token = uuid.uuid4().hex
     # Marker before send: acknowledgement timeout is still an uncertain start.
     try:
@@ -428,6 +439,7 @@ async def guarded_start(client, marker, serial):
         client.video_enabled = False
         raise
     try:
+        client.start_sent_at = time.monotonic()
         await client.command("device.start_livestream", serialNumber=serial)
     except CommandRejected:
         # Definitive command rejection. Recheck before clearing; leave marker on ambiguity.
@@ -452,20 +464,35 @@ async def guarded_stop(client, marker, serial, token):
     if (not token or not record or record.get("state") != "owned"
             or record.get("token") != token or record.get("target") != Marker.target(serial)):
         return
+    # An acknowledged start that never delivered video may still be queued, and come up after we
+    # have looked. 2026-12-06 07:28: an E42 start timed out, this check saw no stream and cleared the
+    # marker; the stream then ran until 10:00, drained the battery, and later wakes skipped it as
+    # someone else's. So keep the marker and watch until a queued start can no longer run.
+    late_until = None
+    if client.video_chunks == 0 and client.start_sent_at is not None:
+        late_until = client.start_sent_at + client.config.late_start_seconds
+    late = False
     try:
-        if await status(client, serial):
+        stopping = await status(client, serial)
+        if stopping:
             await client.command("device.stop_livestream", serialNumber=serial)
         # stop_livestream is asynchronous ({async: true}); the state can lag the acknowledgement.
         # 2026-10-11: an immediate check still saw the stream and left the marker for two days.
         until = time.monotonic() + client.config.stop_confirm_seconds
         while True:
-            if not await status(client, serial):
+            live = await status(client, serial)
+            now = time.monotonic()
+            if not live and (stopping or late_until is None or now >= late_until):
                 marker.clear()
-                log("owned_stream_cleaned")
+                log("owned_stream_cleaned", **({"late_start": True} if late else {}))
                 return
-            if time.monotonic() >= until:
+            if live and not stopping:
+                log("late_stream_detected", after_seconds=round(now - client.start_sent_at, 1))
+                await client.command("device.stop_livestream", serialNumber=serial)
+                stopping, late, until = True, True, now + client.config.stop_confirm_seconds
+            elif stopping and now >= until:
                 break
-            await asyncio.sleep(.3)
+            await asyncio.sleep(.3 if stopping else 2)
         log("stream_cleanup_uncertain", error="still_streaming")
     except Exception as error:
         log("stream_cleanup_uncertain", error=type(error).__name__)

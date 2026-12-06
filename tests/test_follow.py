@@ -72,10 +72,10 @@ class EgoMotionTrackingTests(unittest.TestCase):
         return decision["target_id"]
 
     def test_measured_view_shift_preserves_association(self):
-        uncompensated = AnimalTracker(TrackingPolicy(smoothing=1))
+        uncompensated = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
         self.acquire(uncompensated)
         self.assertEqual(uncompensated.update([animal(.55)], 1)["reason"], "target_not_matched")
-        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
         original = self.acquire(tracker)
         result = tracker.update([animal(.55)], 1, camera={"shift": (-.25, 0), "moving": True})
         self.assertEqual(result["target_id"], original)
@@ -83,7 +83,7 @@ class EgoMotionTrackingTests(unittest.TestCase):
         self.assertEqual(tracker.target["raw_center"], (.55, .5))
 
     def test_no_new_move_while_view_moves_then_resume_when_still(self):
-        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
         self.acquire(tracker)
         moving = {"shift": (-.03, 0), "moving": True}
         self.assertEqual(tracker.update([animal(.77)], 1, camera=moving)["action"], "stop")
@@ -91,7 +91,7 @@ class EgoMotionTrackingTests(unittest.TestCase):
         self.assertEqual(tracker.update([animal(.74)], 1.66, camera=STILL)["action"], "move")
 
     def test_oversized_shift_holds_instead_of_guessing(self):
-        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
         self.acquire(tracker)
         result = tracker.update([animal(.4)], 1, camera={"shift": (-.4, 0), "moving": True})
         self.assertEqual((result["state"], result["reason"]), ("HOLD", "camera_shift_too_large"))
@@ -99,7 +99,7 @@ class EgoMotionTrackingTests(unittest.TestCase):
     def test_track_survives_a_pan_while_movement_evidence_relearns(self):
         # Recorded 2026-10-30 night deer, a moving blob only: nothing is detected while the view
         # pans, nor for ~1.7 s after, while the background is relearned. The same track resumes.
-        tracker = AnimalTracker(TrackingPolicy(smoothing=1, motion_only_moves=True))
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1, motion_only_moves=True, require_travel=False))
         blob = lambda x: animal(x, label="motion", score=.35, area=.005)
         for i, x in enumerate((.85, .84, .83, .82, .81, .80)):
             decision = tracker.update([blob(x)], i / 3, camera=STILL)
@@ -114,7 +114,7 @@ class EgoMotionTrackingTests(unittest.TestCase):
         self.assertEqual((resumed[-1]["reason"], resumed[-1]["action"]), ("target_off_center", "move"))
 
     def test_a_view_that_keeps_moving_still_loses_the_track(self):
-        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
         self.acquire(tracker)
         states = [tracker.update([], 1 + i / 3, camera={"shift": (-.01, 0), "moving": True})["state"]
                   for i in range(13)]
@@ -122,7 +122,7 @@ class EgoMotionTrackingTests(unittest.TestCase):
 
     def test_blob_track_continues_as_a_larger_model_box(self):
         # 2026-10-30: a blob-tracked deer boxed as "dog" 10× its blob area was rejected every other frame.
-        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
         for t in (0, .33, .66):
             original = tracker.update([animal(.5, label="motion", score=.35, area=.005)], t, camera=STILL)["target_id"]
         result = tracker.update([animal(.51, label="dog", score=.5, area=.05)], 1, camera=STILL)
@@ -132,14 +132,14 @@ class EgoMotionTrackingTests(unittest.TestCase):
                          "target_not_matched")
 
     def test_megadetector_animal_boxes_are_followed(self):
-        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
         for t in (0, .33, .66):
             result = tracker.update([animal(.8, label="animal", score=.7), animal(.2, label="vehicle", score=.9)], t, camera=STILL)
         self.assertEqual((result["state"], result["label"], result["action"]), ("TRACKING", "animal", "move"))
         self.assertGreater(result["center"][0], .5)
 
     def test_unknown_motion_does_not_compensate(self):
-        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
         self.acquire(tracker)
         tracker.update([animal(.79)], 1, camera={"shift": None, "moving": None})
         self.assertEqual(tracker.target["raw_center"], (.79, .5))
@@ -323,8 +323,11 @@ class TriggerContextTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DryRunStepIntegrationTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = fixtures.ObserverTests.asyncSetUp
     asyncTearDown = fixtures.ObserverTests.asyncTearDown
+
+    async def asyncSetUp(self):
+        await fixtures.ObserverTests.asyncSetUp(self)
+        fixtures.standing_deer_may_be_followed(self)
 
     async def run_session(self, camera):
         from wildlife_tracker.__main__ import collect_stream

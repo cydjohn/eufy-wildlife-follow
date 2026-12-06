@@ -232,6 +232,8 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = pathlib.Path(self.tmp.name)
         self.config = Config("ws://unused", "", self.dir)
+        import test_observer
+        test_observer.standing_deer_may_be_followed(self)
 
     async def asyncTearDown(self):
         self.tmp.cleanup()

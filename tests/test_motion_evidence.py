@@ -108,8 +108,8 @@ class MotionTrackingTests(unittest.TestCase):
     def test_movement_track_turns_the_camera_once_the_model_confirms_it(self):
         tracker = AnimalTracker()
         for i in range(4):
-            tracker.update([blob(.80 + .01 * i, .5)], i / 3)
-        decision = tracker.update([blob(.84, .5), {"label": "animal", "score": .7, "area": .02, "center": [.84, .5]}], 4 / 3)
+            tracker.update([blob(.80 + .015 * i, .5)], i / 3)
+        decision = tracker.update([blob(.86, .5), {"label": "animal", "score": .7, "area": .02, "center": [.86, .5]}], 4 / 3)
         self.assertEqual((decision["action"], decision["horizontal"]), ("move", "right"))
 
     def test_intermittent_travelling_noise_never_turns_the_camera(self):

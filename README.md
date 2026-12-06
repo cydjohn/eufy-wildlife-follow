@@ -43,6 +43,8 @@ Following is off unless `WILDLIFE_FOLLOW=1`. It also stays off unless the bridge
 - **Limits.** At most 16 forward steps per session, and at most 5 steps away from the start view.
 - **People.** A native person event from the camera means no forward steps in that session.
 - **Movement alone is not enough.** A track seen only by movement, never by the model (insects, rain), never turns the camera.
+- **A box alone is not enough either.** A model box must also have moved (4% of the width, not counting our own pans) before the first step. Under infrared, fixed objects such as stumps or a rain hood's edge can score as "animal".
+- **Let one tracker drive.** If the camera's own motion tracking turns it during a session, the service stops following for that session. On a camera whose native tracking reacts to animals or rain (the E42 does; the S340 mostly reacts to people), turn native tracking off in the Eufy app.
 - **Failed checks.** If a step does not check out, the position is no longer known, so the session stops sending steps and does not try to return. The next session treats wherever the camera points as its new start. `ptz-ledger-clear` exists for manual recovery.
 
 The service never writes camera settings and never sends `ROTATE360`, presets or calibration. When following is off, it sends no movement commands at all.
@@ -125,6 +127,7 @@ All settings live in `.env`; see [`.env.example`](.env.example). The ones you ar
 - Everything runs locally. Camera frames stay in memory and are never written to disk, except by `archive-clips`, which you run on your own recordings.
 - Logs redact serials. Device identity is stored only as a hash.
 - The service starts a stream only when the camera is idle, and stops only the stream it started. If a command outcome is ambiguous, an ownership marker blocks new sessions until `reconcile` confirms the stream is stopped.
+- If a start is acknowledged but no video arrives, the bridge may still deliver the start once the camera connects. The service keeps watching for about two minutes and stops a stream that comes up late.
 - Streaming uses battery. Sessions are bounded, a cooldown follows each session, and low battery skips sessions.
 
 ## Known limitations
