@@ -65,6 +65,10 @@ class Ledger:
 # Measured pan content shift per step, normalized image width (ptz-probe, one camera each).
 # A model missing here follows only once WILDLIFE_PAN_STEP gives its own measurement.
 PAN_STEPS = {"T8170": .118, "SoloCam S340": .118}
+# How long a commanded step may take to show up in the video. The S340 moves ~2 s after the command
+# (p50 2.0 s over 62 steps). 2026-12-09 12:37 an E42 return step moved ~5 s after the command, after
+# the 3.5 s default had already locked following as "step_motion_not_observed" (2 of 5 E42 steps).
+MOTION_TIMEOUTS = {"T8173": 7.0, "SoloCam E42": 7.0}
 
 
 def pan_step(config):
@@ -90,6 +94,7 @@ class FollowController:
         # Closed loop; tilt only once its step and the steps to the upper limit were measured (ptz-probe --axis tilt).
         self.planner = StepPlanner(policy or StepPolicy(
             expected_step=pan_step(config) or StepPolicy.expected_step,
+            motion_timeout=MOTION_TIMEOUTS.get(config.device_model, StepPolicy.motion_timeout),
             tilt_enabled=config.tilt_step > 0, tilt_expected_step=config.tilt_step, max_up_steps=config.tilt_up_steps,
             max_steps=config.max_steps, max_net_steps=config.max_net_steps))
         self.ledger = Ledger(config.data_dir)

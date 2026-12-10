@@ -129,6 +129,12 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         result, _ = await self.session(world_view_x=.5, world_view_y=.12)
         self.assertEqual(self.ws.directions, [])
 
+    def test_e42_waits_longer_for_a_slow_step(self):
+        self.config.device_model = "T8173"
+        self.assertEqual(FollowController(self.client, self.config).planner.policy.motion_timeout, 7.0)
+        self.config.device_model = "T8170"
+        self.assertEqual(FollowController(self.client, self.config).planner.policy.motion_timeout, 3.5)
+
     def test_step_limits_come_from_config(self):
         self.config.max_steps, self.config.max_net_steps = 12, 4
         policy = FollowController(self.client, self.config).planner.policy
