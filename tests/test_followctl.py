@@ -154,6 +154,35 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ledger.exists())
         self.assert_stream_clean()
 
+    async def test_daylight_session_runs_on_while_the_animal_stays(self):
+        # 2026-12-10 15:57: the 30 s daylight cap sent the E42 home while the deer still stood there.
+        self.config.session_seconds = 1
+        self.config.frame_seconds = 30  # the fake camera sends a single chunk; a real one keeps streaming
+        detector = WorldDetector(self.decoder, START + .55 * WIDTH, visible_for=3.0)
+        began = time.monotonic()
+        with patch("wildlife_tracker.__main__.Decoder", lambda codec: self.decoder), \
+             patch("wildlife_tracker.__main__.log"), patch("wildlife_tracker.follow.log"):
+            result = await asyncio.wait_for(collect_stream(self.client, self.config, detector=detector,
+                                                           follow=FollowController(self.client, self.config)), 30)
+        elapsed = time.monotonic() - began
+        self.assertGreaterEqual(elapsed, 2.5)  # held past session_seconds while the deer was in view
+        self.assertLess(elapsed, 8)            # and ended once it had been gone target_loss_seconds
+        self.assertFalse(result["night"])
+        self.assert_stream_clean()
+
+    async def test_daylight_session_without_an_animal_keeps_its_cap(self):
+        self.config.session_seconds = 1
+        self.config.initial_target_seconds = 5
+        self.config.frame_seconds = 30
+        detector = WorldDetector(self.decoder, START + .55 * WIDTH, visible_for=0)
+        began = time.monotonic()
+        with patch("wildlife_tracker.__main__.Decoder", lambda codec: self.decoder), \
+             patch("wildlife_tracker.__main__.log"), patch("wildlife_tracker.follow.log"):
+            await asyncio.wait_for(collect_stream(self.client, self.config, detector=detector,
+                                                  follow=FollowController(self.client, self.config)), 30)
+        self.assertLess(time.monotonic() - began, 2.5)
+        self.assert_stream_clean()
+
     async def test_centered_deer_needs_no_step(self):
         result, _ = await self.session(world_view_x=.55)
         self.assertEqual(self.ws.directions, [])

@@ -34,6 +34,12 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(decisions[-1]["reason"], "awaiting_travel")
         self.assertEqual(len({d["target_id"] for d in decisions}), 1)
 
+    def test_a_very_confident_still_animal_is_followed_without_travel(self):
+        # 2026-12-10 15:57: a deer grazing still at the left edge, scored 0.97.
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        decisions = [tracker.update([animal(.14, .35, "animal", .97)], i / 3) for i in range(3)]
+        self.assertEqual((decisions[-1]["reason"], decisions[-1]["horizontal"]), ("target_off_center", "left"))
+
     def test_travel_since_acquisition_unlocks_the_first_step(self):
         tracker = AnimalTracker(TrackingPolicy(smoothing=1))
         reasons = [tracker.update([animal(.72 + .01 * i)], i / 3)["reason"] for i in range(6)]

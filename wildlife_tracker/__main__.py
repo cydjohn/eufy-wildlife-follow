@@ -180,12 +180,12 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
         last_target = None
         limit = duration or config.session_seconds
         deadline = started + limit
-        extended = waited_out = False
+        extended = waited_out = animal_held = False
         while time.monotonic() < deadline:
             try:
                 frame = await next_frame(deadline)
             except (TimeoutError, asyncio.TimeoutError):
-                if extended and time.monotonic() - started > limit:
+                if (extended or animal_held) and time.monotonic() - started > limit:
                     # Past the normal session length the stream only stays for the recording; end quietly.
                     log("night_hold", ended="video_stopped")
                     stream_end = "video_stopped"
@@ -254,6 +254,11 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                 target = tracker.target
                 if target is not None and target["last_seen"] == frame_received_at and target["matched"] >= 2:
                     last_target = time.monotonic()
+                    if (duration is None and config.animal_hold_seconds > 0
+                            and target["model_best"] >= tracker.policy.move_confidence):  # not movement alone
+                        deadline = max(deadline, min(last_target + config.target_loss_seconds,
+                                                     acquiring + config.animal_hold_seconds))
+                        animal_held = animal_held or deadline > started + limit
                 elif last_target is None and time.monotonic() - started >= config.initial_target_seconds:
                     if not extended:
                         log("initial_target_timeout")

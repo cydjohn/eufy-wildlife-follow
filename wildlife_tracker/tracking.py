@@ -50,6 +50,9 @@ class TrackingPolicy:
     # that never moved (≤0.005 over minutes) at four fixed spots, scored "animal" up to 0.72 under IR;
     # on all recorded S340 follows the animal travelled ≥0.15 within the session.
     require_travel: bool = True
+    # ...unless the model is this sure. 2026-12-10 15:57 a deer grazing still at the frame edge (0.97)
+    # waited 21 s for travel; the fixed IR objects behind require_travel peaked at 0.72.
+    still_move_confidence: float = .85
 
     def __post_init__(self):
         flags = ("motion_only_moves", "require_travel")
@@ -64,7 +67,8 @@ class TrackingPolicy:
                 or self.motion_persistence > 1
                 or self.confirm_frames < 2 or self.resume_frames < 2
                 or not 0 < self.exit_dead_zone < self.enter_dead_zone < .5
-                or not self.continue_confidence <= self.acquire_confidence <= self.move_confidence <= 1
+                or not self.continue_confidence <= self.acquire_confidence <= self.move_confidence
+                <= self.still_move_confidence <= 1
                 or self.duplicate_distance >= self.ambiguity_margin
                 or self.smoothing > 1 or self.maximum_area_ratio < 1
                 or self.maximum_camera_shift >= 1
@@ -271,7 +275,7 @@ class AnimalTracker:
         if self.target["model_best"] < p.move_confidence and not moving_animal:
             # Neither a confident model detection nor a persistent, travelling moving region yet.
             return self._output("TRACKING", "awaiting_confident_detection")
-        if p.require_travel and travelled < p.minimum_travel:
+        if p.require_travel and travelled < p.minimum_travel and self.target["model_best"] < p.still_move_confidence:
             # A confident box that has never moved (in scene coordinates) is not worth a step yet.
             return self._output("TRACKING", "awaiting_travel")
         direction = tuple(self._axis(value - .5, prior) for value, prior in zip(center, self.axes))

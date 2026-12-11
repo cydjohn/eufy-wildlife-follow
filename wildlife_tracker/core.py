@@ -129,6 +129,10 @@ class Config:
     # watching for the stream to come up late and stop it. eufy-security-client holds P2P commands until
     # the station connects and drops them only after 120 s (maxAgeing), so a start can run that late.
     late_start_seconds: float = 125
+    # Daylight sessions end at session_seconds, but not while a confirmed animal is still in view:
+    # then they run until it has been gone target_loss_seconds, at most this long from stream start.
+    # 2026-12-10 15:57: the 30 s cap sent the E42 home while the deer it had just followed stood there.
+    animal_hold_seconds: float = 130
     status_seconds: float = 3600  # device status sample interval (status.jsonl, written only on change)
     # Dead-man's-switch heartbeat (health.py); empty URL = off. URLs are secrets and never logged.
     heartbeat_url: str = ""

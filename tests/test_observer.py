@@ -106,6 +106,9 @@ class ObserverTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.config = Config("ws://fake", "selected123", pathlib.Path(self.tmp.name))
+        # The fake stream is one short chunk and its deer never leaves; the daylight animal hold
+        # has its own tests in test_followctl.
+        self.config.animal_hold_seconds = 0
         self.ws = FakeWS()
         self.client = await EufySocket(self.ws, self.config).open()
         self.marker = Marker(self.config.data_dir)
