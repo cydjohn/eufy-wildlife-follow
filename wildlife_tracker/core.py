@@ -232,11 +232,13 @@ class Marker:
     def target(serial):
         return hashlib.sha256(serial.encode()).hexdigest()
 
-    def write(self, state: str, token=None, serial=None):
+    def write(self, state: str, token=None, serial=None, video=False):
+        """`video` records that the stream delivered pictures, so no queued start can still come up."""
         temporary = self.path.with_suffix(".tmp")
         with temporary.open("w") as file:
             json.dump({"state": state, "token": token,
-                       "target": self.target(serial) if serial else None, "created": time.time()}, file)
+                       "target": self.target(serial) if serial else None, "created": time.time(),
+                       "video": video}, file)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, self.path)
@@ -311,6 +313,12 @@ class EufySocket:
                         and event.get("event") in {"livestream started", "livestream stopped"}):
                     name = event["event"]
                     self.stream_signals[name] = self.stream_signals.get(name, 0) + 1
+                    if name == "livestream stopped" and self.video_chunks:
+                        # End of video: without this the decoder side waited out frame_seconds every time.
+                        if self.video.full():
+                            self.video.get_nowait()
+                            self.video_dropped += 1
+                        self.video.put_nowait(None)
                 if event.get("source") == "device" and event.get("event") == "livestream audio data":
                     # Unused. 2026-12-06: ~15 per second for 2.5 h filled the event queue and the logs.
                     continue
@@ -476,41 +484,94 @@ async def guarded_stop(client, marker, serial, token):
     late_until = None
     if client.video_chunks == 0 and client.start_sent_at is not None:
         late_until = client.start_sent_at + client.config.late_start_seconds
-    late = False
-    try:
-        stopping = await status(client, serial)
-        if stopping:
-            await client.command("device.stop_livestream", serialNumber=serial)
-        # stop_livestream is asynchronous ({async: true}); the state can lag the acknowledgement.
-        # 2026-10-11: an immediate check still saw the stream and left the marker for two days.
-        until = time.monotonic() + client.config.stop_confirm_seconds
-        while True:
+    await _settle(client, marker, serial, late_until, client.start_sent_at)
+
+
+async def _settle(client, marker, serial, late_until, sent_at):
+    """Stop the stream the marker stands for and clear the marker once that is confirmed.
+
+    late_until: until then a queued start may still come up, so "not streaming" proves nothing.
+    Returns False, marker kept, when the outcome stays unknown.
+    """
+    stopping = late = False
+    first, failures, until = True, 0, None
+    while True:
+        try:
             live = await status(client, serial)
             now = time.monotonic()
-            if not live and (stopping or late_until is None or now >= late_until):
+            if live and not stopping:
+                if late_until is not None and not first:
+                    late = True
+                    log("late_stream_detected", after_seconds=round(now - sent_at, 1) if sent_at is not None else None)
+                await client.command("device.stop_livestream", serialNumber=serial)
+                stopping, until = True, time.monotonic() + client.config.stop_confirm_seconds
+            elif not live and (stopping or late_until is None or now >= late_until):
                 marker.clear()
                 log("owned_stream_cleaned", **({"late_start": True} if late else {}))
-                return
-            if live and not stopping:
-                log("late_stream_detected", after_seconds=round(now - client.start_sent_at, 1))
-                await client.command("device.stop_livestream", serialNumber=serial)
-                stopping, late, until = True, True, now + client.config.stop_confirm_seconds
+                return True
             elif stopping and now >= until:
-                break
-            await asyncio.sleep(.3 if stopping else 2)
-        log("stream_cleanup_uncertain", error="still_streaming")
-    except Exception as error:
-        log("stream_cleanup_uncertain", error=type(error).__name__)
+                # stop_livestream is asynchronous ({async: true}); the state can lag the acknowledgement.
+                # 2026-10-11: an immediate check still saw the stream and left the marker for two days.
+                log("stream_cleanup_uncertain", error="still_streaming")
+                return False
+            first, failures = False, 0
+        except Exception as error:
+            # One slow or rejected query must not end the watch; a lost connection does.
+            failures += 1
+            if client.closed or failures >= 3:
+                log("stream_cleanup_uncertain", error=type(error).__name__)
+                return False
+        await asyncio.sleep(.3 if stopping else 2)
 
 
-async def reconcile(client, marker, serial):
+async def finish_cleanup(work, seconds=15):
+    """Await stream cleanup so that SIGTERM cannot cut it off; once cancelled it gets `seconds` more.
+
+    What is still open then (a late-start watch) stays in the marker and is resumed at the next start.
+    """
+    task = asyncio.ensure_future(work)
+    cancelled = None
+    if not asyncio.current_task().cancelling():
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    try:
+        await asyncio.wait({task}, timeout=seconds)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    if cancelled:
+        raise cancelled
+
+
+async def reconcile(client, marker, serial, stop=False):
+    """Resolve a marker left by an earlier session or process.
+
+    stop=False only looks. stop=True (the service) also stops that stream and waits out a start that
+    may still be queued: the marker says this service asked for it, and nobody else will end it.
+    """
     if not marker.exists():
         return
     record = marker.read()
     if not record or record.get("target") != Marker.target(serial):
         raise ProtocolError("Ownership marker belongs to another or unknown device")
-    if not await status(client, serial):
+    late_until = sent_at = None
+    if not record.get("video"):
+        window, created = client.config.late_start_seconds, record.get("created")
+        age = time.time() - created if isinstance(created, (int, float)) else 0
+        if age < 0:
+            age = 0  # wall clock moved back: wait the full window, never longer
+        sent_at = time.monotonic() - age
+        late_until = sent_at + window
+    if stop:
+        log("ownership_reconciling", state=record.get("state"))
+        await _settle(client, marker, serial, late_until, sent_at)
+    elif await status(client, serial):
+        log("ownership_reconciliation_required")
+    elif late_until is not None and time.monotonic() < late_until:
+        log("ownership_reconciliation_waiting", seconds=round(late_until - time.monotonic()))
+    else:
         marker.clear()
         log("ownership_reconciled_stopped")
-    else:
-        log("ownership_reconciliation_required")

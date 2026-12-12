@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from wildlife_tracker.core import Config
+from wildlife_tracker.core import Config, Marker
 from wildlife_tracker.health import Heartbeat
 
 ALIVE = "https://hc-ping.example/secret-check"
@@ -16,6 +16,10 @@ FAIL = ALIVE + "/fail"
 class FakeClient:
     def __init__(self):
         self.reader_task = asyncio.get_running_loop().create_future()
+        self.connected = {"driver.is_connected": True, "driver.is_push_connected": True}
+
+    async def command(self, command):
+        return {"connected": self.connected[command]}
 
 
 class HeartbeatTests(unittest.IsolatedAsyncioTestCase):
@@ -98,6 +102,52 @@ class HeartbeatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("heartbeat_failed", kinds)
         self.assertNotIn("heartbeat_fail_reported", kinds)
 
+    async def beat(self, heartbeat, client, marker=None, seconds=.05):
+        client.reader_task = asyncio.get_running_loop().create_future()
+        with patch("wildlife_tracker.health.log") as logged:
+            task = asyncio.create_task(heartbeat.alive(client, marker))
+            await asyncio.sleep(seconds)
+            client.reader_task.set_result(None)
+            await task
+        return [(c.args[0], c.kwargs.get("reason")) for c in logged.call_args_list]
+
+    async def test_no_alive_ping_while_eufy_cloud_or_push_is_down(self):
+        # The bridge process can be up while the account or push channel is down: no event ever arrives.
+        for command, reason in (("driver.is_connected", "eufy_cloud_disconnected"),
+                                ("driver.is_push_connected", "eufy_push_disconnected")):
+            with self.subTest(command):
+                self.calls.clear()
+                heartbeat, client = self.heartbeat(), FakeClient()
+                client.connected[command] = False
+                logged = await self.beat(heartbeat, client)
+                self.assertEqual(logged.count(("heartbeat_withheld", reason)), 1)
+                self.assertEqual(self.calls, [])
+                self.now += 601
+                await self.beat(heartbeat, client)
+                self.assertEqual(self.calls, [FAIL])
+                client.connected[command] = True
+                self.assertIn(("heartbeat_recovered", None), await self.beat(heartbeat, client))
+                self.assertIn(ALIVE, self.calls)
+
+    async def test_stuck_ownership_marker_withholds_the_ping(self):
+        marker = Marker(self.config.data_dir)
+        marker.write("owned", "token", "selected123")
+        heartbeat, client = self.heartbeat(), FakeClient()
+        await self.beat(heartbeat, client, marker)
+        self.assertIn(ALIVE, self.calls)  # a running session has a marker too
+        self.calls.clear()
+        heartbeat.stuck_after = -1
+        self.assertIn(("heartbeat_withheld", "stream_ownership_stuck"), await self.beat(heartbeat, client, marker))
+        self.assertEqual(self.calls, [])
+
+    async def test_failed_ping_is_not_a_recovery(self):
+        def broken(url, timeout):
+            raise OSError("offline")
+        heartbeat = self.heartbeat(broken)
+        heartbeat.down_since, heartbeat.fail_sent = self.now, True
+        self.assertNotIn(("heartbeat_recovered", None), await self.beat(heartbeat, FakeClient()))
+        self.assertEqual((heartbeat.down_since, heartbeat.fail_sent), (1000.0, True))
+
     async def test_without_a_fail_url_only_the_monitor_timeout_alerts(self):
         self.config.heartbeat_fail_url = ""
         heartbeat = self.heartbeat()
@@ -143,8 +193,9 @@ class RunLoopWiringTests(unittest.IsolatedAsyncioTestCase):
         alive_started = asyncio.Event()
         heartbeat = MagicMock()
         heartbeat.link_failed = AsyncMock()
-        async def alive(c):
+        async def alive(c, marker):
             self.assertIs(c, client)
+            self.assertFalse(marker.exists())
             alive_started.set()
             await asyncio.Event().wait()
         heartbeat.alive = alive

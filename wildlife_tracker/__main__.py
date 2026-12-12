@@ -10,7 +10,7 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
-from .core import CONTEXT_EVENTS, Config, Journal, Marker, ProtocolError, RunLock, connect, guarded_start, guarded_stop, log, metadata_summary, reconcile, status, trigger_context, wake_event
+from .core import CONTEXT_EVENTS, Config, Journal, Marker, ProtocolError, RunLock, connect, finish_cleanup, guarded_start, guarded_stop, log, metadata_summary, reconcile, status, trigger_context, wake_event
 from .vision import MEGADETECTOR_CLASSES, Decoder, Detector, PROMPTS, model_labels
 from .health import Heartbeat
 from .tracking import AnimalTracker
@@ -56,6 +56,13 @@ async def selected_device(client, config):
         raise ProtocolError("Selected device is not a supported SoloCam (S340 or E42)")
     config.device_model = model
     return model, values
+
+
+class NoVideo(TimeoutError):
+    """The camera sent no (more) pictures. Says nothing about the model worker, which stays loaded."""
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
 
 
 async def collect_stream(client, config, *, detector=None, duration=None, keep_detector=False, follow=None):
@@ -114,8 +121,9 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
             if client.reader_task in done:
                 raise ConnectionError("WS reader stopped during stream startup")
             if chunk_task not in done:
-                raise TimeoutError("First video chunk deadline")
+                raise NoVideo("no_first_video")
             chunk, metadata = chunk_task.result()
+            marker.write("owned", ownership_token, config.serial, video=True)
             timings["first_video_seconds"] = round(time.monotonic() - acquiring, 3)
         finally:
             if not chunk_task.done():
@@ -131,7 +139,13 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
         async def feeder():
             await decoder.feed(chunk)
             while not client.closed:
-                part, meta = await asyncio.wait_for(client.video.get(), config.frame_seconds)
+                try:
+                    item = await asyncio.wait_for(client.video.get(), config.frame_seconds)
+                except (TimeoutError, asyncio.TimeoutError):
+                    raise NoVideo("video_timeout") from None
+                if item is None:
+                    raise NoVideo("video_stopped")  # the bridge reported "livestream stopped"
+                part, meta = item
                 if {"H264": "h264", "H265": "hevc", "HEVC": "hevc"}.get(str(meta.get("videoCodec")).upper()) != decoder.fmt:
                     raise ProtocolError("Video codec changed midstream")
                 await decoder.feed(part)
@@ -140,7 +154,8 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
         feed_task = asyncio.create_task(feeder())
 
         async def next_frame(until):
-            """The next decoded frame, or None at `until`; feeder/reader failures propagate."""
+            """The next decoded frame, or None at `until`. NoVideo once the camera stops sending;
+            other feeder/reader failures propagate."""
             if feed_task.done():
                 await feed_task
             if client.reader_task.done():
@@ -156,23 +171,51 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                     await feed_task
                 if frame_task not in done:
                     return None
-                return frame_task.result()
+                try:
+                    return frame_task.result()
+                except (TimeoutError, asyncio.TimeoutError):
+                    raise NoVideo("video_timeout") from None
             finally:
                 if not frame_task.done():
                     frame_task.cancel()
                     await asyncio.gather(frame_task, return_exceptions=True)
 
+        def note_camera(camera):
+            nonlocal previous_moving
+            if camera and camera.get("shift") is not None:
+                camera_summary["known_frames"] += 1
+                camera_summary["moving_frames"] += bool(camera["moving"])
+                camera_summary["max_shift"] = max(camera_summary["max_shift"], *(abs(v) for v in camera["shift"]))
+            elif inference_count > 1:
+                camera_summary["unknown_frames"] += 1
+            moving = camera.get("moving") if camera else None
+            if moving is not previous_moving and inference_count > 1:
+                # Our own steps, or view motion this service did not command: native tracking, wind, a scene change.
+                log("camera_motion", moving=moving, shift=camera.get("shift") if camera else None,
+                    response=camera.get("response") if camera else None)
+                previous_moving = moving
+
         async def return_home():
             """Return by verified reverse steps while the owned stream still shows the view."""
+            nonlocal stream_end
             until = time.monotonic() + follow.return_seconds()
             while True:
-                frame = await next_frame(until)
+                try:
+                    frame = await next_frame(until)
+                except NoVideo as error:
+                    # 2026-12-10 16:01: the E42 ended its stream during the return and the whole session
+                    # was lost as a TimeoutError. Without pictures the view is unknown; say so and finish.
+                    stream_end = error.reason
+                    follow.fail("stream_stopped_during_return")
+                    break
                 if frame is None:
                     follow.fail("return_deadline")
                     break
                 detector.submit(frame)
                 await detector.result(config.frame_seconds)
-                if await follow.return_step(time.monotonic(), getattr(detector, "camera", None)):
+                camera = getattr(detector, "camera", None)
+                note_camera(camera)
+                if await follow.return_step(time.monotonic(), camera):
                     break
             log("follow_return", verified=follow.return_verified, offset=follow.offset)
 
@@ -180,17 +223,17 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
         last_target = None
         limit = duration or config.session_seconds
         deadline = started + limit
-        extended = waited_out = animal_held = False
+        extended = waited_out = had_target = False
         while time.monotonic() < deadline:
             try:
                 frame = await next_frame(deadline)
-            except (TimeoutError, asyncio.TimeoutError):
-                if (extended or animal_held) and time.monotonic() - started > limit:
-                    # Past the normal session length the stream only stays for the recording; end quietly.
-                    log("night_hold", ended="video_stopped")
-                    stream_end = "video_stopped"
-                    break
-                raise
+            except NoVideo as error:
+                if not frame_count:
+                    raise  # nothing was ever decoded: a failed session
+                # The camera ended its stream (usually with its own clip), at whatever point of the session.
+                stream_end = error.reason
+                log("video_ended", reason=stream_end, seconds=round(time.monotonic() - started, 1))
+                break
             if frame is None:
                 break
             frame_count += 1
@@ -214,18 +257,7 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                     extended = True
                     deadline = max(deadline, acquiring + config.night_hold_seconds)
                     log("night_session", observe_seconds=round(deadline - time.monotonic(), 1))
-                if camera and camera.get("shift") is not None:
-                    camera_summary["known_frames"] += 1
-                    camera_summary["moving_frames"] += bool(camera["moving"])
-                    camera_summary["max_shift"] = max(camera_summary["max_shift"], *(abs(v) for v in camera["shift"]))
-                elif inference_count > 1:
-                    camera_summary["unknown_frames"] += 1
-                moving = camera.get("moving") if camera else None
-                if moving is not previous_moving and inference_count > 1:
-                    # View motion not commanded by this service: native tracking, wind, or an unknown scene change.
-                    log("camera_motion", moving=moving, shift=camera.get("shift") if camera else None,
-                        response=camera.get("response") if camera else None)
-                    previous_moving = moving
+                note_camera(camera)
                 now = time.monotonic()
                 decision = tracker.update(found, now=now, observed_at=frame_received_at, camera=camera)
                 if decision["action"] != "none" or decision["state"] != previous_tracking_state:
@@ -254,12 +286,12 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                 target = tracker.target
                 if target is not None and target["last_seen"] == frame_received_at and target["matched"] >= 2:
                     last_target = time.monotonic()
+                    had_target = True
                     if (duration is None and config.animal_hold_seconds > 0
                             and target["model_best"] >= tracker.policy.move_confidence):  # not movement alone
                         deadline = max(deadline, min(last_target + config.target_loss_seconds,
                                                      acquiring + config.animal_hold_seconds))
-                        animal_held = animal_held or deadline > started + limit
-                elif last_target is None and time.monotonic() - started >= config.initial_target_seconds:
+                elif not had_target and time.monotonic() - started >= config.initial_target_seconds:
                     if not extended:
                         log("initial_target_timeout")
                         break
@@ -274,12 +306,19 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                     if follow and follow.returning_needed():
                         phase = "follow_return"
                         await return_home()
+                        if stream_end:
+                            break
                         phase = "decode"
+                        tracker = AnimalTracker()  # old tracks are in the coordinates of the view we left
+                        previous_tracking_state = None
                     last_target = None
         if follow and follow.returning_needed():
             phase = "follow_return"
-            await return_home()
-        if night and config.night_hold_seconds > 0:
+            if stream_end:
+                follow.fail("stream_stopped_before_return")
+            else:
+                await return_home()
+        if night and config.night_hold_seconds > 0 and not stream_end:
             # Stopping mid-recording at night switched the IR light off; outlast Eufy's clip instead.
             phase = "night_hold"
             held = time.monotonic()
@@ -288,11 +327,10 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
             try:
                 while time.monotonic() < hold_until and await next_frame(hold_until) is not None:
                     pass
-            except (TimeoutError, asyncio.TimeoutError):
-                # Video stopped arriving: the hold has nothing left to protect; stop normally.
-                ended = "video_stopped"
+            except NoVideo as error:
+                ended = error.reason  # the hold has nothing left to protect; stop normally
             log("night_hold", seconds=round(time.monotonic() - held, 1), ended=ended)
-            stream_end = stream_end or ended
+            stream_end = ended
         return {"frames": frame_count, "inferences": inference_count, "detections": detection_count, "skipped": False,
                 "night": night,
                 "labels": labels, "camera_motion": camera_summary if detector else None,
@@ -313,10 +351,10 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                               **{k: v for k, v in timings.items() if k != "model_start_seconds"},
                               "ended": stream_end, "signals": dict(client.stream_signals)}
         client.video_enabled = False
-        if feed_task:
-            feed_task.cancel()
-            await asyncio.gather(feed_task, return_exceptions=True)
         try:
+            if feed_task:
+                feed_task.cancel()
+                await asyncio.gather(feed_task, return_exceptions=True)
             if decoder:
                 await decoder.close()
         finally:
@@ -325,7 +363,7 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                     detector.close()
             finally:
                 if ownership_token:
-                    await guarded_stop(client, marker, config.serial, ownership_token)
+                    await finish_cleanup(guarded_stop(client, marker, config.serial, ownership_token))
 
 
 class WarmModel:
@@ -435,7 +473,7 @@ async def _run(config, action, capture_seconds, show_serials, models):
                 model, values = await selected_device(client, config)
                 log("selected_device", model=model, serial_redacted=True)
                 if marker.exists():
-                    await reconcile(client, marker, config.serial)
+                    await finish_cleanup(reconcile(client, marker, config.serial, stop=action == "run"))
             if action == "reconcile":
                 print(json.dumps({"ownership_uncertain": marker.exists(), "stream_running": await status(client, config.serial)}))
                 return
@@ -469,7 +507,7 @@ async def _run(config, action, capture_seconds, show_serials, models):
             unavailable = follow_available(client, config)
             log("follow_mode", enabled=config.follow, available=unavailable is None, reason=unavailable)
             if heartbeat:
-                alive_task = asyncio.create_task(heartbeat.alive(client))
+                alive_task = asyncio.create_task(heartbeat.alive(client, marker))
             if action == "run":
                 status_task = asyncio.create_task(status_log(client, config, status_journal, last_status))
             # One session at a time. Events accumulated during a session are stale and discarded.
@@ -489,9 +527,9 @@ async def _run(config, action, capture_seconds, show_serials, models):
                 if config.mode == "listen" or not wake_event(event, config.serial):
                     continue
                 if marker.exists():
-                    # The stream may have stopped since; a verified stopped stream clears the marker.
+                    # A stop that failed earlier: try again before giving this wake up.
                     try:
-                        await reconcile(client, marker, config.serial)
+                        await finish_cleanup(reconcile(client, marker, config.serial, stop=True))
                     except ProtocolError as error:
                         log("ownership_reconciliation_refused", error=type(error).__name__)
                 if marker.exists():
@@ -509,7 +547,7 @@ async def _run(config, action, capture_seconds, show_serials, models):
                 try:
                     log("state", value="OBSERVING")
                     detector = await models.acquire() if models else Detector(config.model_path, config.confidence)
-                    follow = FollowController(client, config) if unavailable is None else None
+                    follow = FollowController(client, config, since=triggered - 5) if unavailable is None else None
                     outcome = await collect_stream(client, config, detector=detector, keep_detector=models is not None,
                                                    follow=follow)
                     trigger = trigger_context(client.device_events, triggered - 5)
@@ -521,8 +559,14 @@ async def _run(config, action, capture_seconds, show_serials, models):
                     journal.write("session_failed", error=type(error).__name__,
                                   started=round(time.time() - (time.monotonic() - triggered), 3), device=device,
                                   stream=getattr(client, "last_stream", None))
-                    if models:
+                    if models and not isinstance(error, NoVideo):
                         models.close()  # A fresh worker is loaded at the next acquire.
+                if marker.exists() and not client.closed:
+                    # An unanswered start or an unconfirmed stop: resolve it now, not at the next animal.
+                    try:
+                        await finish_cleanup(reconcile(client, marker, config.serial, stop=True))
+                    except ProtocolError as error:
+                        log("ownership_reconciliation_refused", error=type(error).__name__)
                 while not client.events.empty():
                     client.events.get_nowait()
                 log("state", value="COOLDOWN")

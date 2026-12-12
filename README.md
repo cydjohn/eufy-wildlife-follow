@@ -80,11 +80,13 @@ Then work through these steps with one-off containers (`docker compose run --rm 
 
 While `WILDLIFE_ENABLED=0`, the `run` action refuses to start. Use one-off `run --rm` containers until step 5.
 
-To be told when it stops working, set `WILDLIFE_HEARTBEAT_URL` to a [Healthchecks.io](https://healthchecks.io) check (period 5 min, grace 10 min). The alert then also fires when the host is down or offline, not only when the bridge fails.
+To be told when it stops working, set `WILDLIFE_HEARTBEAT_URL` to a [Healthchecks.io](https://healthchecks.io) check (period 5 min, grace 10 min). The alert then also fires when the host is down or offline, not only when the bridge fails. Pings are withheld as well while the bridge reports its Eufy cloud or push connection down, or while a stream-ownership marker stays unresolved.
 
 Watch it with `docker compose logs -f wildlife-follow`. Every line is a JSON event, such as `animal_observed`, `follow_step`, `follow_step_measured`, `target_lost` and `session_complete`.
 
 Container logs rotate. Two files in the data directory are kept: `sessions.jsonl` has one line per session (result, follow summary, how the stream started and ended, and the camera's battery and Wi-Fi signal at the time), and `status.jsonl` samples battery, charging, battery temperature and Wi-Fi signal hourly, writing a line only when something changed. Neither contains serials or images.
+
+If the camera ends its stream while the view is turned away, the service cannot return it: the next session starts from that view. The leftover steps add up in `ptz-drift.json` and in each session's `drift_estimate`. It is only an estimate, so nothing turns the camera back automatically; point it home in the Eufy app, then run `ptz-ledger-clear`.
 
 ## Commands
 
@@ -99,8 +101,8 @@ Container logs rotate. Two files in the data directory are kept: `sessions.jsonl
 | `probe-stream --seconds N` | start and decode a short stream, no inference | streams |
 | `trial` / `pilot` | supervised single or few-session acceptance | streams |
 | `ptz-probe [--axis pan\|tilt]` | supervised step measurement, one confirmed step at a time | moves |
-| `reconcile` | clear a stale stream-ownership marker once the stream is confirmed stopped | read-only |
-| `ptz-ledger-clear` | manual follow recovery | no |
+| `reconcile` | clear a stale stream-ownership marker once the stream is confirmed stopped; never stops a stream itself | read-only |
+| `ptz-ledger-clear` | manual follow recovery; also resets the drift estimate | no |
 | `replay --path clip.mp4` | run detection and tracking on recorded clips | no |
 | `archive-clips --path in --out out` | keep only the animal parts of recordings | no |
 
@@ -121,15 +123,15 @@ All settings live in `.env`; see [`.env.example`](.env.example). The ones you ar
 | `WILDLIFE_MIN_BATTERY` | `25` | skip sessions below this battery % |
 | `WILDLIFE_MAX_NET_STEPS` | `5` | furthest pan from the start view |
 | `WILDLIFE_PAN_STEP` | built in for S340 | measured pan step (fraction of image width) from `ptz-probe`; required to follow with any other model |
-| `WILDLIFE_HEARTBEAT_URL` | off | pinged every 5 min while connected to eufy-security-ws (dead-man's switch, e.g. Healthchecks.io) |
+| `WILDLIFE_HEARTBEAT_URL` | off | pinged every 5 min while eufy-security-ws and its Eufy connections are up (dead-man's switch, e.g. Healthchecks.io) |
 | `WILDLIFE_HEARTBEAT_FAIL_URL` | off | hit once after 10 min without a connection, so the alert does not wait for the grace period |
 
 ## Privacy and safety
 
 - Everything runs locally. Camera frames stay in memory and are never written to disk, except by `archive-clips`, which you run on your own recordings.
 - Logs redact serials. Device identity is stored only as a hash.
-- The service starts a stream only when the camera is idle, and stops only the stream it started. If a command outcome is ambiguous, an ownership marker blocks new sessions until `reconcile` confirms the stream is stopped.
-- If a start is acknowledged but no video arrives, the bridge may still deliver the start once the camera connects. The service keeps watching for about two minutes and stops a stream that comes up late.
+- The service starts a stream only when the camera is idle, and stops only the stream it started. Before each start it writes an ownership marker. If the outcome is ambiguous (no answer, lost connection, restart), the running service uses that marker to stop its own stream and confirm it; new sessions wait until then. A stream without a marker is never stopped.
+- If a start is acknowledged but no video arrives, the bridge may still deliver the start once the camera connects. The service keeps watching for about two minutes, also across a reconnect or restart, and stops a stream that comes up late.
 - Streaming uses battery. Sessions are bounded, a cooldown follows each session, and low battery skips sessions.
 
 ## Known limitations

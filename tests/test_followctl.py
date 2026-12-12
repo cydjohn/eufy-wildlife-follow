@@ -16,9 +16,9 @@ from unittest.mock import AsyncMock, patch
 
 import test_observer as fixtures
 import test_probe as scene_fixtures
-from wildlife_tracker.__main__ import collect_stream
+from wildlife_tracker.__main__ import NoVideo, collect_stream
 from wildlife_tracker.core import Config, EufySocket, Marker
-from wildlife_tracker.follow import FollowController, Ledger, follow_available, ledger_clear
+from wildlife_tracker.follow import Drift, FollowController, Ledger, follow_available, ledger_clear
 from wildlife_tracker.tracking import AnimalTracker
 from wildlife_tracker.vision import HEIGHT, WIDTH
 
@@ -182,6 +182,98 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
                                                   follow=FollowController(self.client, self.config)), 30)
         self.assertLess(time.monotonic() - began, 2.5)
         self.assert_stream_clean()
+
+    async def held_session(self, stop_when, night=False, view_x=.8, visible_for=20):
+        """A session without fixed duration in which the camera ends its own stream once stop_when() is true."""
+        self.config.frame_seconds = 30
+        stopped = []
+        def on_frame(detector):
+            if not stopped and stop_when():
+                stopped.append(time.monotonic())
+                self.ws.stream = False
+                self.ws.incoming.put_nowait(json.dumps({"type": "event", "event": {"source": "device",
+                    "serialNumber": "selected123", "event": "livestream stopped"}}))
+        detector = WorldDetector(self.decoder, START + view_x * WIDTH, visible_for, on_frame, night=night)
+        with patch("wildlife_tracker.__main__.Decoder", lambda codec: self.decoder), \
+             patch("wildlife_tracker.__main__.log"), patch("wildlife_tracker.follow.log"):
+            result = await asyncio.wait_for(collect_stream(self.client, self.config, detector=detector,
+                                                           follow=FollowController(self.client, self.config)), 20)
+        self.assertLess(time.monotonic() - stopped[0], 2)  # noticed at once, not after frame_seconds
+        self.assertEqual(self.client.last_stream["ended"], "video_stopped")
+        self.assertGreater(result["inferences"], 0)
+        self.assert_stream_clean()
+        return result
+
+    async def test_camera_stopping_while_turned_away_ends_the_session_normally(self):
+        self.config.session_seconds = 1
+        result = await self.held_session(lambda: (self.ledger.read() or {}).get("state") == "known"
+                                         and len(self.ws.directions) == 2)
+        self.assertEqual(result["follow"]["uncertain"], "stream_stopped_before_return")
+        self.assertIs(result["follow"]["return_verified"], False)
+        self.assertEqual(self.ws.directions, [2, 2])  # nothing is sent blind
+        self.assertEqual(self.ledger.read()["pan"], 2)
+        # The next session starts from this view, and the offset is kept as an estimate.
+        with patch("wildlife_tracker.follow.log") as logged:
+            resumed = FollowController(self.client, self.config)
+        self.assertEqual(resumed.summary()["drift_estimate"], {"pan": 2, "tilt": 0, "interruptions": 1})
+        self.assertIn("view_drift_estimated", [c.args[0] for c in logged.call_args_list])
+
+    async def test_camera_stopping_during_the_return_ends_the_session_normally(self):
+        # 2026-12-10 16:01, E42: the session was journaled as a TimeoutError without any statistics.
+        result = await self.held_session(lambda: 1 in self.ws.directions, visible_for=2.5)
+        self.assertEqual(result["follow"]["uncertain"], "stream_stopped_during_return")
+
+    async def test_camera_stopping_early_at_night_is_not_a_failure(self):
+        # 2026-12-10 17:23 and 20:32, E42: failed although the camera never turned.
+        began = time.monotonic()
+        result = await self.held_session(lambda: time.monotonic() - began > .5, night=True, view_x=.55)
+        self.assertTrue(result["night"])
+        self.assertIsNone(result["follow"]["uncertain"])
+
+    async def test_a_model_timeout_is_still_a_failure(self):
+        class Stuck(WorldDetector):
+            async def result(self, timeout):
+                raise TimeoutError("Model worker deadline")
+        with patch("wildlife_tracker.__main__.Decoder", lambda codec: self.decoder), \
+             patch("wildlife_tracker.__main__.log"), self.assertRaises(TimeoutError) as caught:
+            await collect_stream(self.client, self.config, detector=Stuck(self.decoder, START))
+        self.assertNotIsInstance(caught.exception, NoVideo)
+        self.assert_stream_clean()
+
+    async def test_night_return_starts_a_fresh_track_and_reports_no_missing_target(self):
+        self.config.initial_target_seconds = .3
+        self.config.night_hold_seconds = 7
+        self.config.frame_seconds = 30
+        with patch("wildlife_tracker.__main__.log") as logged, patch("wildlife_tracker.follow.log"), \
+             patch("wildlife_tracker.__main__.Decoder", lambda codec: self.decoder):
+            await collect_stream(self.client, self.config, duration=3, follow=FollowController(self.client, self.config),
+                                 detector=WorldDetector(self.decoder, START + .8 * WIDTH, 3.0, night=True))
+        kinds = [c.args[0] for c in logged.call_args_list]
+        self.assertIn("target_lost", kinds)
+        self.assertNotIn("initial_target_timeout", kinds)
+
+    def test_drift_adds_up_until_home_is_confirmed(self):
+        for pan in (-1, -2):
+            self.ledger.write(pan, "known")
+            with patch("wildlife_tracker.follow.log"):
+                FollowController(self.client, self.config)
+        drift = Drift(self.config.data_dir)
+        self.assertEqual(drift.total(), {"pan": -3, "tilt": 0, "interruptions": 2})
+        self.assertEqual(self.ws.directions, [])  # never acted on
+        with patch("wildlife_tracker.follow.log"):
+            self.assertTrue(asyncio.run(ledger_clear(self.config, confirm=AsyncMock(return_value=True))))
+        self.assertEqual(drift.total(), {"pan": 0, "tilt": 0, "interruptions": 0})
+
+    async def test_person_event_just_before_the_wake_counts_after_a_slow_start(self):
+        woke = time.monotonic() - 20  # e.g. the model had to be loaded first
+        self.client.device_events.append((woke - 1, "person detected"))
+        late = FollowController(self.client, self.config)
+        late._guard(None)
+        self.assertIsNone(late.no_follow)
+        right = FollowController(self.client, self.config, since=woke - 5)
+        with patch("wildlife_tracker.follow.log"):
+            right._guard(None)
+        self.assertEqual(right.no_follow, "person_present_native_tracking")
 
     async def test_centered_deer_needs_no_step(self):
         result, _ = await self.session(world_view_x=.55)

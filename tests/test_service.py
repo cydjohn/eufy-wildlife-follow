@@ -163,16 +163,24 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_leftover_marker_is_rechecked_on_wake(self):
         # 2026-10-11: a marker left by one uncertain cleanup blocked every later event until restart.
-        self.marker.write("owned", "earlier-session", self.config.serial)
+        self.marker.write("owned", "earlier-session", self.config.serial, video=True)
         calls = await self.serve(1)
         self.assertEqual(self.count(calls, "session_complete"), 1)
         self.assertEqual(self.count(calls, "wake_blocked_uncertain_ownership"), 0)
         self.assertFalse(self.marker.exists())
 
-    async def test_marker_with_running_stream_still_blocks(self):
-        self.marker.write("owned", "earlier-session", self.config.serial)
+    async def test_own_leftover_stream_is_stopped_and_the_next_wake_runs(self):
+        # Before 2026-12-11 the service only logged it: the stream ran on and every wake was refused.
+        self.marker.write("owned", "earlier-session", self.config.serial, video=True)
         self.ws.stream = True
-        self.ws.video_payload = synthetic_h264()
+        calls = await self.serve(1)
+        self.assertEqual(self.ws.commands.count("device.stop_livestream"), 2)  # the old one, then this session's
+        self.assertEqual(self.count(calls, "session_complete"), 1)
+        self.assertFalse(self.marker.exists())
+
+    async def test_missing_video_keeps_the_warm_worker(self):
+        # The camera failed, not the model; reloading it would delay the next session.
+        self.config.startup_seconds, self.config.late_start_seconds = .1, .1
         async def connect_existing(_):
             return self.client
         with patch("wildlife_tracker.__main__.connect", connect_existing), \
@@ -181,14 +189,38 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(run(self.config, "run"))
             await asyncio.sleep(.05)
             self.wake()
-            await asyncio.sleep(.3)
+            for _ in range(300):
+                await asyncio.sleep(.01)
+                if self.count(recorded.call_args_list, "session_failed"):
+                    break
+            self.assertFalse(FakeDetector.instances[0].closed)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.journal()[0]["error"], "NoVideo")
+        self.assertEqual(len(FakeDetector.instances), 1)
+        self.assertFalse(self.ws.stream)
+        self.assertFalse(self.marker.exists())
+
+    async def test_marker_with_a_stream_that_will_not_stop_still_blocks(self):
+        self.marker.write("owned", "earlier-session", self.config.serial, video=True)
+        self.ws.stream, self.ws.stop_lag, self.config.stop_confirm_seconds = True, 100, .2
+        self.ws.video_payload = synthetic_h264()
+        async def connect_existing(_):
+            return self.client
+        with patch("wildlife_tracker.__main__.connect", connect_existing), \
+             patch("wildlife_tracker.__main__.Detector", FakeDetector), \
+             patch("wildlife_tracker.__main__.log") as recorded:
+            task = asyncio.create_task(run(self.config, "run"))
+            await asyncio.sleep(.05)
+            await asyncio.sleep(.6)
+            self.wake()
+            await asyncio.sleep(.8)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertEqual(self.count(recorded.call_args_list, "wake_blocked_uncertain_ownership"), 1)
         self.assertTrue(self.marker.exists())
         self.assertNotIn("device.start_livestream", self.ws.commands)
-        self.assertNotIn("device.stop_livestream", self.ws.commands)
 
     async def test_session_reaching_its_limit_is_not_a_failure(self):
         # A target present for the whole session used to hit a near-zero inference timeout at the deadline.

@@ -29,8 +29,10 @@ PERSON_EVENTS = {"person detected", "stranger person detected"}
 
 class Ledger:
     """Durable net pan/tilt offset from the start view, fsynced like the stream marker."""
+    name = "ptz-ledger.json"
+
     def __init__(self, directory):
-        self.path = Path(directory) / "ptz-ledger.json"
+        self.path = Path(directory) / self.name
 
     def exists(self):
         return self.path.exists()
@@ -41,10 +43,10 @@ class Ledger:
         except (OSError, ValueError):
             return {"state": "unreadable"} if self.path.exists() else None
 
-    def write(self, pan, state, tilt=0):
+    def write(self, pan, state, tilt=0, **extra):
         temporary = self.path.with_suffix(".tmp")
         with temporary.open("w") as file:
-            json.dump({"pan": pan, "tilt": tilt, "state": state, "updated": time.time()}, file)
+            json.dump({"pan": pan, "tilt": tilt, "state": state, "updated": time.time(), **extra}, file)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, self.path)
@@ -60,6 +62,29 @@ class Ledger:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+class Drift(Ledger):
+    """Sum of the offsets that interrupted returns left behind, since the last confirmed home.
+
+    An estimate for people to act on: an interrupted step may or may not have moved the camera, so
+    nothing here ever turns the camera. 2026-12-06 the S340 stayed two steps left, unrecorded.
+    """
+    name = "ptz-drift.json"
+    alert_steps = 2
+
+    def add(self, ledger):
+        total = self.total()
+        for axis in ("pan", "tilt"):
+            value = (ledger or {}).get(axis)
+            total[axis] += value if isinstance(value, int) and not isinstance(value, bool) else 0
+        total["interruptions"] += 1
+        self.write(total["pan"], "estimate", tilt=total["tilt"], interruptions=total["interruptions"])
+        return total
+
+    def total(self):
+        saved = self.read() or {}
+        return {key: saved[key] if isinstance(saved.get(key), int) else 0 for key in ("pan", "tilt", "interruptions")}
 
 
 # Measured pan content shift per step, normalized image width (ptz-probe, one camera each).
@@ -88,7 +113,8 @@ def follow_available(client, config):
 
 
 class FollowController:
-    def __init__(self, client, config, policy=None):
+    def __init__(self, client, config, policy=None, since=None):
+        """since: monotonic time from which a native person event counts (default: 5 s before now)."""
         self.client = client
         self.config = config
         # Closed loop; tilt only once its step and the steps to the upper limit were measured (ptz-probe --axis tilt).
@@ -98,15 +124,21 @@ class FollowController:
             tilt_enabled=config.tilt_step > 0, tilt_expected_step=config.tilt_step, max_up_steps=config.tilt_up_steps,
             max_steps=config.max_steps, max_net_steps=config.max_net_steps))
         self.ledger = Ledger(config.data_dir)
-        self.started = time.monotonic()
+        self.since = time.monotonic() - 5 if since is None else since
         self.no_follow = None
         self.uncertain = None
         self.steps_sent = 0
         self.return_verified = None
+        self.last_step = None
+        self.drift = Drift(config.data_dir)
         if self.ledger.exists():
             # A previous session lost the position. Waiting for the user cost four days of following
             # (2026-11-07 lock, a deer passed unfollowed on 11-11), so start from the current view instead.
-            log("follow_rezeroed", previous=self.ledger.read())
+            previous = self.ledger.read()
+            total = self.drift.add(previous)
+            log("follow_rezeroed", previous=previous, drift=total)
+            if max(abs(total["pan"]), abs(total["tilt"])) >= Drift.alert_steps:
+                log("view_drift_estimated", **total)
             self.ledger.clear()
         client.extra_commands = frozenset({PTZ_COMMAND})
 
@@ -146,7 +178,7 @@ class FollowController:
             log("follow_locked", level="no_follow", reason=reason, offset=self.offset)
 
     def _guard(self, camera):
-        if any(name in PERSON_EVENTS and at >= self.started - 5 for at, name in self.client.device_events):
+        if any(name in PERSON_EVENTS and at >= self.since for at, name in self.client.device_events):
             self._stop_following("person_present_native_tracking")
         if (camera or {}).get("moving") and self.planner.pending is None:
             # Not our step: native tracking, wind or a scene change moved the view.
@@ -159,7 +191,8 @@ class FollowController:
         was_pending = self.planner.pending is not None
         plan = self.planner.plan(decision, now, camera, returning=returning)
         if self.planner.measured:
-            log("follow_step_measured", returning=returning, verified=not self.planner.locked, **self.planner.measured)
+            self.last_step = {"returning": returning, "verified": not self.planner.locked, **self.planner.measured}
+            log("follow_step_measured", **self.last_step)
             self.planner.measured = None
         if self.planner.locked:
             self._mark_uncertain(self.planner.locked)
@@ -181,6 +214,9 @@ class FollowController:
                 self._mark_uncertain(f"send_failed:{type(error).__name__}")
                 return plan
             self.steps_sent += 1
+            if self.planner.pending:
+                # The camera has its time to move from the acknowledgement, not from before the send.
+                self.planner.pending["sent"] = time.monotonic()
             log("follow_step", label=plan["command"]["label"], offset=self.offset, tilt=self.tilt, returning=returning)
         return plan
 
@@ -233,14 +269,15 @@ class FollowController:
         return {"enabled": True, "steps_sent": self.steps_sent, "offset": self.offset, "tilt_offset": self.tilt,
                 "up_limit_reached": self.planner.up_limit,
                 "no_follow": self.no_follow, "uncertain": self.uncertain,
-                "return_verified": self.return_verified, "ledger_present": self.ledger.exists()}
+                "return_verified": self.return_verified, "ledger_present": self.ledger.exists(),
+                "last_step": self.last_step, "drift_estimate": self.drift.total()}
 
 
 async def ledger_clear(config, confirm=None):
     """Supervised: clear a left-over ledger only after the user confirms in the owner App that the camera is home."""
     from .probe import stdin_confirm
-    ledger = Ledger(config.data_dir)
-    state = ledger.read()
+    ledger, drift = Ledger(config.data_dir), Drift(config.data_dir)
+    state = ledger.read() or drift.read()
     log("READY", mode="ptz-ledger-clear", ledger=state,
         awaiting="user_confirms_camera_at_home_in_app_then_stdin_HOME")
     if state is None:
@@ -250,5 +287,6 @@ async def ledger_clear(config, confirm=None):
         log("ledger_kept", ledger=state)
         return False
     ledger.clear()
+    drift.clear()
     log("ledger_cleared", previous=state)
     return True

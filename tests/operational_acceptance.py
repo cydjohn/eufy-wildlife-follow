@@ -247,7 +247,7 @@ async def main(warm):
                 assert not camera.streaming and not marker.exists() and p.proc.returncode == 0
                 report("sigterm_active", seconds=round(time.monotonic() - began, 3), stream_stopped=True, children_reaped=True)
 
-                # Disconnect during active stream retains uncertainty; reconnect never takes over.
+                # Disconnect during an active stream: after the reconnect the service ends its own stream.
                 p = await launch(WILDLIFE_INITIAL_TARGET_SECONDS="30", WILDLIFE_SESSION_SECONDS="30")
                 await eventually(lambda: p.count("selected_device") == 1)
                 await camera.wake()
@@ -257,27 +257,27 @@ async def main(warm):
                 for ws in list(camera.clients):
                     await ws.close()
                 await eventually(lambda: p.count("selected_device") >= 2, 10)
-                await camera.wake()
-                await eventually(lambda: p.count("wake_blocked_uncertain_ownership") >= 1)
-                assert marker.exists() and camera.streaming
+                await eventually(lambda: p.count("owned_stream_cleaned") >= 1, 15)
+                assert not marker.exists() and not camera.streaming
                 assert camera.commands.count("device.start_livestream") == starts
-                assert camera.commands.count("device.stop_livestream") == stops
+                assert camera.commands.count("device.stop_livestream") == stops + 1
                 await p.stop()
-                report("disconnect_reconnect", uncertainty_preserved=True, no_takeover=True)
+                report("disconnect_reconnect", own_stream_stopped=True)
 
-                # A fresh invocation also refuses a prior process's running stream.
+                # Without a marker a running stream is someone else's: never stopped, the wake is skipped.
+                camera.streaming = True
+                stops = camera.commands.count("device.stop_livestream")
                 p = await launch()
-                await eventually(lambda: p.count("ownership_reconciliation_required") >= 1)
+                await eventually(lambda: p.count("selected_device") == 1)
                 await camera.wake()
-                await eventually(lambda: p.count("wake_blocked_uncertain_ownership") >= 1)
-                assert camera.commands.count("device.start_livestream") == starts
+                await eventually(lambda: p.count("skip_existing_stream") >= 1, 20)
+                assert camera.streaming and camera.commands.count("device.start_livestream") == starts
                 assert camera.commands.count("device.stop_livestream") == stops
                 await p.stop()
-                camera.streaming = False  # Synthetic device later stops by itself; never a service stop.
+                camera.streaming = False
                 p = await launch()
-                await eventually(lambda: p.count("ownership_reconciled_stopped") == 1)
-                assert not marker.exists()
-                report("restart_reconciliation", running_blocks=True, stopped_clears=True)
+                await eventually(lambda: p.count("selected_device") == 1)
+                report("foreign_stream", never_stopped=True)
 
                 # Abrupt loss releases the OS lock but leaves the durable marker.
                 await camera.wake()
@@ -287,13 +287,12 @@ async def main(warm):
                 starts = camera.commands.count("device.start_livestream")
                 stops = camera.commands.count("device.stop_livestream")
                 p = await launch()
-                await eventually(lambda: p.count("ownership_reconciliation_required") == 1)
-                await camera.wake()
-                await eventually(lambda: p.count("wake_blocked_uncertain_ownership") >= 1)
+                await eventually(lambda: p.count("owned_stream_cleaned") == 1)
+                assert not marker.exists() and not camera.streaming
                 assert camera.commands.count("device.start_livestream") == starts
-                assert camera.commands.count("device.stop_livestream") == stops
+                assert camera.commands.count("device.stop_livestream") == stops + 1
                 await p.stop()
-                report("abrupt_loss_restart", marker_preserved=True, no_takeover=True, lock_reacquired=True)
+                report("abrupt_loss_restart", marker_preserved=True, own_stream_stopped=True, lock_reacquired=True)
                 allowed = {"set_api_schema", "start_listening", "device.get_properties", "device.is_livestreaming",
                     "device.start_livestream", "device.stop_livestream"}
                 assert set(camera.commands) <= allowed

@@ -5,13 +5,14 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import patch
 
 sys.modules.setdefault("websockets", types.SimpleNamespace(connect=None))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from wildlife_tracker.core import Config, EufySocket, Marker, ProtocolError, guarded_start, guarded_stop, reconcile, wake_event
+from wildlife_tracker.core import Config, EufySocket, Marker, ProtocolError, finish_cleanup, guarded_start, guarded_stop, reconcile, wake_event
 from wildlife_tracker.__main__ import collect_stream, main, run, selected_device
 from wildlife_tracker.tracking import AnimalTracker, TrackingPolicy
 from wildlife_tracker.vision import Decoder, FRAME_BYTES, LABELS, PROMPTS, model_labels
@@ -172,6 +173,82 @@ class ObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(asyncio.get_running_loop().time() - began, .4)  # watched, not cleared at once
         self.assertFalse(self.marker.exists())
         self.assertNotIn("device.stop_livestream", self.ws.commands)
+
+    async def test_one_failed_query_does_not_end_the_late_start_watch(self):
+        self.ws.start_delay = .8
+        self.config.late_start_seconds = 6
+        token = await guarded_start(self.client, self.marker, self.config.serial)
+        command, failed = self.client.command, []
+        async def flaky(name, **arguments):
+            if name == "device.is_livestreaming" and not failed:
+                failed.append(name)
+                raise TimeoutError
+            return await command(name, **arguments)
+        with patch.object(self.client, "command", flaky):
+            await guarded_stop(self.client, self.marker, self.config.serial, token)
+        self.assertTrue(failed)
+        self.assertFalse(self.ws.stream)
+        self.assertFalse(self.marker.exists())
+
+    async def test_unanswered_start_is_resolved_by_the_service_reconcile(self):
+        # The start command timed out, so there is no token; the bridge still runs it later.
+        self.ws.start_ack = None
+        with self.assertRaises(ProtocolError):
+            await guarded_start(self.client, self.marker, self.config.serial)
+        self.ws.stream, self.ws.starts_at = False, asyncio.get_running_loop().time() + 1
+        self.config.late_start_seconds = 5
+        with patch("wildlife_tracker.core.log"):
+            await reconcile(self.client, self.marker, self.config.serial)
+            self.assertTrue(self.marker.exists())  # "not streaming" proves nothing yet; looking changes nothing
+            await reconcile(self.client, self.marker, self.config.serial, stop=True)
+        self.assertEqual(self.ws.commands.count("device.stop_livestream"), 1)
+        self.assertFalse(self.ws.stream)
+        self.assertFalse(self.marker.exists())
+
+    async def test_reconcile_only_stops_when_asked(self):
+        self.ws.stream = True
+        self.marker.write("owned", "earlier-process", self.config.serial, video=True)
+        await reconcile(self.client, self.marker, self.config.serial)
+        self.assertTrue(self.ws.stream and self.marker.exists())
+        await reconcile(self.client, self.marker, self.config.serial, stop=True)
+        self.assertFalse(self.ws.stream or self.marker.exists())
+
+    async def test_marker_clock_changes_never_wait_longer_than_the_window(self):
+        self.config.late_start_seconds = .5
+        for created, longest in ((time.time() + 9999, 3), (time.time() - 9999, .5), ("bad", 3)):
+            with self.subTest(created=created):
+                self.marker.write("owned", "t", self.config.serial)
+                record = {**self.marker.read(), "created": created}
+                self.marker.path.write_text(json.dumps(record))
+                began = time.monotonic()
+                await reconcile(self.client, self.marker, self.config.serial, stop=True)
+                self.assertFalse(self.marker.exists())
+                self.assertLess(time.monotonic() - began, longest)
+
+    async def test_shutdown_during_the_stop_still_stops_the_stream(self):
+        self.ws.stop_lag = .4
+        token = await guarded_start(self.client, self.marker, self.config.serial)
+        task = asyncio.create_task(finish_cleanup(guarded_stop(self.client, self.marker, self.config.serial, token)))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self.ws.stream)
+        self.assertFalse(self.marker.exists())
+
+    async def test_shutdown_does_not_wait_out_the_late_start_watch(self):
+        self.ws.start_delay = 100
+        token = await guarded_start(self.client, self.marker, self.config.serial)
+        task = asyncio.create_task(finish_cleanup(
+            guarded_stop(self.client, self.marker, self.config.serial, token), seconds=.3))
+        await asyncio.sleep(.05)
+        began = time.monotonic()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertTrue(self.marker.exists())  # the next start resumes the watch from `created`
 
     async def test_session_with_video_is_cleared_without_waiting(self):
         self.ws.video_payload = b"\x00\x00\x00\x01"

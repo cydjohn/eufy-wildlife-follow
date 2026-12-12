@@ -1,6 +1,7 @@
 """Dead-man's-switch heartbeat for the service's link to eufy-security-ws.
 
-While the WebSocket reader is alive, GET `WILDLIFE_HEARTBEAT_URL` every
+While the WebSocket reader is alive, the bridge reports its Eufy cloud and push
+connections up, and no stream-ownership marker is stuck, GET `WILDLIFE_HEARTBEAT_URL` every
 `heartbeat_seconds`. A monitor such as Healthchecks.io alerts when the pings stop,
 which also covers a crashed container or a host that is down or offline. Once the
 link has failed for `heartbeat_fail_seconds`, GET `WILDLIFE_HEARTBEAT_FAIL_URL`
@@ -30,6 +31,8 @@ class Heartbeat:
         self.fail_url = config.heartbeat_fail_url
         self.interval = config.heartbeat_seconds
         self.fail_after = config.heartbeat_fail_seconds
+        # Past the longest session plus the late-start watch, a marker is no longer being worked on.
+        self.stuck_after = config.late_start_seconds + 300
         self.opener = opener
         self.clock = clock
         self.down_since = None
@@ -46,21 +49,49 @@ class Heartbeat:
             return False
         return True
 
-    async def alive(self, client):
-        """Ping while this connection's reader runs; the caller cancels it when the link drops."""
-        first = True
+    async def _problem(self, client, marker):
+        """Why events may not arrive although the link to the bridge is up, or None.
+
+        Both queries read the bridge's memory; neither contacts a camera.
+        """
+        for command, name in (("driver.is_connected", "eufy_cloud_disconnected"),
+                              ("driver.is_push_connected", "eufy_push_disconnected")):
+            try:
+                if (await client.command(command)).get("connected") is False:
+                    return name
+            except Exception:
+                return "bridge_not_answering"
+        if marker is not None and marker.exists():
+            created = (marker.read() or {}).get("created")
+            if not isinstance(created, (int, float)) or time.time() - created > self.stuck_after:
+                return "stream_ownership_stuck"  # every wake is refused while this lasts
+        return None
+
+    async def alive(self, client, marker=None):
+        """Ping while this connection works end to end; the caller cancels it when the link drops."""
+        first, withheld = True, None
         while not client.reader_task.done():
-            if await self._get(self.url, "alive") and first:
-                log("heartbeat_ok", interval_seconds=self.interval)
-                first = False
-            if self.down_since is not None:
-                log("heartbeat_recovered", down_seconds=round(self.clock() - self.down_since))
-            self.down_since = None
-            self.fail_sent = False
+            problem = await self._problem(client, marker)
+            if problem:
+                if problem != withheld:
+                    log("heartbeat_withheld", reason=problem)
+                withheld = problem
+                await self.link_failed()
+                await asyncio.sleep(min(self.interval, 60))
+                continue
+            withheld = None
+            if await self._get(self.url, "alive"):
+                if first:
+                    log("heartbeat_ok", interval_seconds=self.interval)
+                    first = False
+                if self.down_since is not None:
+                    log("heartbeat_recovered", down_seconds=round(self.clock() - self.down_since))
+                self.down_since = None
+                self.fail_sent = False
             await asyncio.sleep(self.interval)
 
     async def link_failed(self):
-        """Called after every failed connection attempt; reports the outage once it has lasted long enough."""
+        """Called after every failed connection attempt or health check; reports the outage once it has lasted long enough."""
         now = self.clock()
         if self.down_since is None:
             self.down_since = now

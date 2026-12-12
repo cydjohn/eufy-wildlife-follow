@@ -53,8 +53,9 @@ class StepPolicy:
                 raise ValueError("Step timing and geometry must be positive and finite")
         if self.step_tolerance >= 1 or self.expected_step >= .5:
             raise ValueError("Step geometry out of range")
-        for value in (self.max_steps, self.max_net_steps, self.settle_frames):
-            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 20:
+        # 32 is also the limit Config accepts; a lower one here failed every session, not the start-up.
+        for value, upper in ((self.max_steps, 32), (self.max_net_steps, 20), (self.settle_frames, 20)):
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= upper:
                 raise ValueError("Step budgets must be small positive integers")
         if not isinstance(self.tilt_enabled, bool) or not isinstance(self.closed_loop, bool):
             raise ValueError("Flags must be boolean")
@@ -84,6 +85,10 @@ class StepPlanner:
         p, pending = self.policy, self.pending
         shift = (camera or {}).get("shift")
         moving = (camera or {}).get("moving")
+        # Recorded with every outcome: a frame without a usable shift may hide part of the motion.
+        pending["frames"] += 1
+        pending["unknown"] += moving is None
+        seen = {"axis": pending["axis"], "frames": pending["frames"], "unknown_frames": pending["unknown"]}
         if pending["onset"] is None:
             if moving:
                 pending["onset"] = now
@@ -98,6 +103,7 @@ class StepPlanner:
                     self.pending = None
                     self.up_limit = True
                     return None
+                self.measured = seen
                 self.locked = "step_motion_not_observed"
                 return self.locked
             if pending["onset"] is not None:
@@ -115,13 +121,14 @@ class StepPlanner:
                 floor = .2 if pending["axis"] == "tilt" and pending["delta"] < 0 else 1 - p.step_tolerance
                 low, high = expected * floor, expected * (1 + p.step_tolerance)
                 self.pending = None
-                self.measured = {"axis": pending["axis"], "along": round(along, 4), "across": round(across, 4),
+                self.measured = {**seen, "along": round(along, 4), "across": round(across, 4),
                                  "accepted": [round(low, 4), round(high, 4)]}
                 if not low <= along <= high or across > p.maximum_cross_axis:
                     self.locked = "step_shift_mismatch"
                     return self.locked
                 return None
             if now - pending["onset"] > p.settle_timeout:
+                self.measured = seen
                 self.locked = "step_not_settled"
                 return self.locked
         return "awaiting_step_motion" if pending["onset"] is None else "awaiting_step_settle"
@@ -166,7 +173,7 @@ class StepPlanner:
         self.last_step = now
         if self.policy.closed_loop:
             self.pending = {"sent": now, "axis": axis, "delta": delta, "onset": None, "still": 0,
-                            "unmeasured": False, "shift": [0.0, 0.0]}
+                            "unmeasured": False, "shift": [0.0, 0.0], "frames": 0, "unknown": 0}
         return self._output("step", label)
 
     def finish(self):
