@@ -514,13 +514,23 @@ async def _run(config, action, capture_seconds, show_serials, models):
             while True:
                 event_task = asyncio.create_task(client.events.get())
                 try:
-                    done, _ = await asyncio.wait({event_task, client.reader_task}, return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait({event_task, client.reader_task},
+                                                 timeout=config.idle_reconcile_seconds if marker.exists() else None,
+                                                 return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     if not event_task.done():
                         event_task.cancel()
                         await asyncio.gather(event_task, return_exceptions=True)
                 if client.reader_task in done:
                     raise ConnectionError("WS reader stopped")
+                if event_task not in done or event_task.cancelled():
+                    # Idle with a marker left: recheck now, not only at the next wake.
+                    if marker.exists():
+                        try:
+                            await finish_cleanup(reconcile(client, marker, config.serial, stop=True))
+                        except ProtocolError as error:
+                            log("ownership_reconciliation_refused", error=type(error).__name__)
+                    continue
                 event = event_task.result()
                 if event.get("source") == "device" and event.get("serialNumber") == config.serial:
                     log("device_event", event=event["event"] if event.get("event") in CONTEXT_EVENTS else "other")

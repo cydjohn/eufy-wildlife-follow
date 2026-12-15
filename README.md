@@ -130,7 +130,7 @@ All settings live in `.env`; see [`.env.example`](.env.example). The ones you ar
 
 - Everything runs locally. Camera frames stay in memory and are never written to disk, except by `archive-clips`, which you run on your own recordings.
 - Logs redact serials. Device identity is stored only as a hash.
-- The service starts a stream only when the camera is idle, and stops only the stream it started. Before each start it writes an ownership marker. If the outcome is ambiguous (no answer, lost connection, restart), the running service uses that marker to stop its own stream and confirm it; new sessions wait until then. A stream without a marker is never stopped.
+- The service starts a stream only when the camera is idle, and stops only the stream it started. Before each start it writes an ownership marker. If the outcome is ambiguous (no answer, lost connection, restart), the running service uses that marker to stop its own stream and confirm it, rechecking every minute while idle; new sessions wait until then. A stream without a marker is never stopped.
 - If a start is acknowledged but no video arrives, the bridge may still deliver the start once the camera connects. The service keeps watching for about two minutes, also across a reconnect or restart, and stops a stream that comes up late.
 - Streaming uses battery. Sessions are bounded, a cooldown follows each session, and low battery skips sessions.
 

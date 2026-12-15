@@ -222,6 +222,34 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.marker.exists())
         self.assertNotIn("device.start_livestream", self.ws.commands)
 
+    async def test_slow_stop_is_rechecked_while_idle(self):
+        # 2026-12-15 11:28: the E42 stop showed after stop_confirm_seconds; with no later wake the marker
+        # stayed, the heartbeat was withheld, and Healthchecks alarmed although the camera had stopped.
+        self.marker.write("owned", "earlier-session", self.config.serial, video=True)
+        self.ws.stream, self.ws.stop_lag = True, .5
+        self.config.stop_confirm_seconds, self.config.idle_reconcile_seconds = .1, .2
+        async def connect_existing(_):
+            return self.client
+        with patch("wildlife_tracker.__main__.connect", connect_existing), \
+             patch("wildlife_tracker.__main__.Detector", FakeDetector), \
+             patch("wildlife_tracker.__main__.log"), patch("wildlife_tracker.core.log") as recorded:
+            task = asyncio.create_task(run(self.config, "run"))
+            for _ in range(200):
+                await asyncio.sleep(.01)
+                if self.count(recorded.call_args_list, "stream_cleanup_uncertain"):
+                    break
+            self.assertTrue(self.marker.exists())  # the first check could not confirm the stop
+            for _ in range(200):
+                await asyncio.sleep(.01)
+                if not self.marker.exists():
+                    break
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.ws.stream)
+        self.assertEqual(self.count(recorded.call_args_list, "owned_stream_cleaned"), 1)
+        self.assertNotIn("device.start_livestream", self.ws.commands)
+
     async def test_session_reaching_its_limit_is_not_a_failure(self):
         # A target present for the whole session used to hit a near-zero inference timeout at the deadline.
         from wildlife_tracker.__main__ import collect_stream

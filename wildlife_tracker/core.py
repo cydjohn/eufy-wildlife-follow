@@ -125,6 +125,10 @@ class Config:
     max_steps: int = 16           # forward follow steps per session (StepPolicy.max_steps)
     max_net_steps: int = 5        # furthest excursion from the start view, per axis
     stop_confirm_seconds: float = 5  # how long to wait for an acknowledged stop to show as stopped
+    # While idle with a marker left (a stop not yet confirmed), recheck this often. 2026-12-15 11:28: the
+    # E42 stop took longer than stop_confirm_seconds; nothing rechecked until a wake, and the marker
+    # aged past the heartbeat limit although the camera had long stopped.
+    idle_reconcile_seconds: float = 60
     # After an acknowledged start that never delivered video, how long (from the start command) to keep
     # watching for the stream to come up late and stop it. eufy-security-client holds P2P commands until
     # the station connects and drops them only after 120 s (maxAgeing), so a start can run that late.
