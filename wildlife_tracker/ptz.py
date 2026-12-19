@@ -88,13 +88,19 @@ class StepPlanner:
         # Recorded with every outcome: a frame without a usable shift may hide part of the motion.
         pending["frames"] += 1
         pending["unknown"] += moving is None
-        seen = {"axis": pending["axis"], "frames": pending["frames"], "unknown_frames": pending["unknown"]}
+        gap, missed = (camera or {}).get("gap"), (camera or {}).get("missed")
+        pending["resolved"] += gap == "resolved"
+        pending["unresolved"] += gap == "unresolved"
+        seen = {"axis": pending["axis"], "frames": pending["frames"], "unknown_frames": pending["unknown"],
+                "resolved_gaps": pending["resolved"]}
         if pending["onset"] is None:
-            if moving:
+            if moving or missed:  # missed: it moved during frames that could not be measured
                 pending["onset"] = now
             else:
                 pending["still"] += moving is False
-                pending["unmeasured"] = pending["unmeasured"] or moving is None
+                # An unknown frame proves nothing, unless the views before and after it were matched.
+                pending["unmeasured"] = (moving is None or pending["unresolved"] > 0
+                                         or (pending["unmeasured"] and gap != "resolved"))
             if pending["onset"] is None and now - pending["sent"] > p.motion_timeout:
                 if (pending["axis"] == "tilt" and pending["delta"] < 0 and not pending["unmeasured"]
                         and pending["still"] >= p.settle_frames):
@@ -173,7 +179,8 @@ class StepPlanner:
         self.last_step = now
         if self.policy.closed_loop:
             self.pending = {"sent": now, "axis": axis, "delta": delta, "onset": None, "still": 0,
-                            "unmeasured": False, "shift": [0.0, 0.0], "frames": 0, "unknown": 0}
+                            "unmeasured": False, "shift": [0.0, 0.0], "frames": 0, "unknown": 0,
+                            "resolved": 0, "unresolved": 0}
         return self._output("step", label)
 
     def finish(self):

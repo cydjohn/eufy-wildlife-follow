@@ -64,6 +64,129 @@ class CameraMotionTests(unittest.TestCase):
         self.assertIsNone(result["moving"])
 
 
+class MotionGapTests(unittest.TestCase):
+    """An unmeasurable frame during a turn: 8 of 9 lost E42 follows, 2026-12-12 to 12-18."""
+    def view(self, x=0, y=0, seed=3):
+        import cv2
+        import numpy as np
+        from wildlife_tracker.motion import prepare
+        rng = np.random.default_rng(seed)
+        scene = cv2.GaussianBlur((rng.random((HEIGHT + 400, WIDTH + 400, 3)) * 255).astype(np.uint8), (0, 0), 6)
+        scene = cv2.normalize(scene, None, 0, 255, cv2.NORM_MINMAX)
+        return prepare(np.ascontiguousarray(scene[200 + y:200 + y + HEIGHT, 200 + x:200 + x + WIDTH]).tobytes(),
+                       WIDTH, HEIGHT)
+
+    def run_views(self, *views):
+        from wildlife_tracker.motion import CameraMotion
+        motion = CameraMotion()
+        return [motion.update(v) for v in views]
+
+    def test_direct_shift_covers_whole_steps_on_both_axes(self):
+        from wildlife_tracker.motion import view_shift
+        home = self.view()
+        for x, y in ((98, 0), (-98, 0), (0, 40), (0, -90), (0, 0)):
+            dx, dy = view_shift(home, self.view(x, y))
+            self.assertAlmostEqual(dx, -x / WIDTH, delta=.013)
+            self.assertAlmostEqual(dy, -y / HEIGHT, delta=.02)
+
+    def test_different_scenes_do_not_match(self):
+        from wildlife_tracker.motion import view_shift
+        self.assertIsNone(view_shift(self.view(), self.view(seed=8)))
+
+    def test_turn_hidden_by_an_unknown_frame_is_recovered(self):
+        import numpy as np
+        home, partway, turned = self.view(), self.view(20), self.view(98)
+        blank = np.zeros_like(home)
+        results = self.run_views(home, home, partway, blank, turned, turned, turned)
+        self.assertIsNone(results[3]["moving"])
+        found = [r for r in results if r["gap"]]
+        self.assertEqual([r["gap"] for r in found], ["resolved"])
+        self.assertIs(found[0]["moving"], False)
+        self.assertAlmostEqual(sum(r["shift"][0] for r in results if r["shift"]), -98 / WIDTH, delta=.013)
+
+    def test_measuring_does_not_change_the_views(self):
+        # OpenCV windows its inputs in place at this size; each view was then compared half erased.
+        home, turned = self.view(), self.view(40)
+        copies = home.copy(), turned.copy()
+        self.run_views(home, turned, home)
+        self.assertTrue((home == copies[0]).all() and (turned == copies[1]).all())
+
+    def test_still_view_around_an_unknown_frame_missed_nothing(self):
+        import numpy as np
+        home = self.view()
+        last = self.run_views(home, home, np.zeros_like(home), home, home)
+        found = [r for r in last if r["gap"]]
+        self.assertEqual([(r["gap"], r["missed"]) for r in found], [("resolved", None)])
+
+    def test_an_impossibly_large_single_shift_is_unknown_not_a_turn(self):
+        # E42 2026-12-12 01:17: one frame of (-0.405, -0.284), then a still view.
+        from unittest.mock import patch
+        import cv2
+        home = self.view()
+        peaks = iter([((0.0, 0.0), .9), ((-64.8, -25.6), .435), ((0.0, 0.0), .8)])
+        with patch.object(cv2, "phaseCorrelate", lambda *a: next(peaks)):
+            results = self.run_views(home, home, home, home)
+        self.assertIsNone(results[2]["moving"])
+        self.assertEqual((results[3]["gap"], results[3]["jump"], results[3]["missed"]), ("resolved", True, None))
+
+
+class PlannerGapTests(unittest.TestCase):
+    UNKNOWN = {"shift": None, "response": .05, "moving": None, "gap": None, "missed": None}
+
+    def recovered(self, shift, missed):
+        return {"shift": shift, "response": .8, "moving": False, "gap": "resolved", "missed": missed}
+
+    def planner(self):
+        planner = StepPlanner(StepPolicy(expected_step=.154, motion_timeout=7))
+        self.assertEqual(planner.plan(move("left"), 0, STILL)["reason"], "step")
+        return planner
+
+    def test_step_with_an_unmeasured_frame_verifies(self):
+        # E42 2026-12-16 07:31: 0.028 seen, one unknown frame, then still; locked as step_shift_mismatch.
+        planner = self.planner()
+        planner.plan(move("left"), 2.3, {"shift": (.028, .002), "moving": True})
+        planner.plan(move("left"), 2.5, self.UNKNOWN)
+        planner.plan(move("left"), 2.6, self.recovered((.12, 0.0), (.12, 0.0)))
+        self.assertEqual(planner.plan({"action": "none"}, 2.9, STILL)["reason"], "no_move_proposal")
+        self.assertIsNone(planner.locked)
+        self.assertAlmostEqual(planner.measured["along"], .148, places=3)
+
+    def test_step_hidden_entirely_by_unknown_frames_verifies(self):
+        # E42 2026-12-16 16:56: nothing but one unknown frame; locked as step_motion_not_observed.
+        planner = self.planner()
+        planner.plan(move("left"), 2.5, self.UNKNOWN)
+        planner.plan(move("left"), 2.7, self.recovered((.15, 0.0), (.15, 0.0)))
+        planner.plan({"action": "none"}, 3, STILL)
+        self.assertIsNone(planner.locked)
+        self.assertIsNone(planner.pending)
+
+    def test_recovered_shift_in_the_wrong_direction_still_locks(self):
+        planner = self.planner()
+        planner.plan(move("left"), 2.5, self.UNKNOWN)
+        planner.plan(move("left"), 2.7, self.recovered((-.15, 0.0), (-.15, 0.0)))
+        planner.plan({"action": "none"}, 3, STILL)
+        self.assertEqual(planner.locked, "step_shift_mismatch")
+
+    def test_unresolved_gap_still_locks(self):
+        planner = self.planner()
+        planner.plan(move("left"), 2.3, {"shift": (.028, .002), "moving": True})
+        planner.plan(move("left"), 2.5, self.UNKNOWN)
+        planner.plan(move("left"), 2.6, {**STILL, "gap": "unresolved", "missed": None})
+        planner.plan({"action": "none"}, 2.9, STILL)
+        self.assertEqual(planner.locked, "step_shift_mismatch")
+
+    def test_upper_limit_accepts_only_resolved_gaps(self):
+        for gap, locked in (("resolved", None), ("unresolved", "step_motion_not_observed")):
+            planner = StepPlanner(ClosedLoopTiltTests.POLICY)
+            planner.plan(move("center", "up"), 0, STILL)
+            planner.plan(move("center", "up"), 1, self.UNKNOWN)
+            planner.plan(move("center", "up"), 1.3, {**STILL, "gap": gap, "missed": None})
+            for t in (2, 3, 3.6):
+                planner.plan(move("center", "up"), t, STILL)
+            self.assertEqual(planner.locked, locked)
+            self.assertEqual(planner.up_limit, locked is None)
+
+
 class EgoMotionTrackingTests(unittest.TestCase):
     def acquire(self, tracker, x=.8):
         for t in (0, .33, .66):

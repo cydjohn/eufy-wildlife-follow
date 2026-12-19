@@ -336,6 +336,22 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.ledger.exists())
         self.assert_stream_clean()
 
+    def test_scene_change_at_the_start_view_does_not_stop_following(self):
+        # 2026-12-11 to 12-16: 12 of 15 E42 "unexplained_view_motion" stops were one impossible frame.
+        still = {"shift": (0.0, 0.0), "moving": False}
+        for away, camera, expected in (
+                (0, {**still, "gap": "unresolved", "jump": True}, (None, None)),
+                (0, {**still, "gap": "resolved", "jump": True}, (None, None)),
+                (0, {**still, "gap": "resolved", "missed": (.1, 0.0)}, ("unexplained_view_motion", None)),
+                (1, {**still, "gap": "resolved", "jump": True}, (None, None)),
+                (1, {**still, "gap": "unresolved", "jump": True}, (None, "unexplained_view_motion_away_from_start")),
+                (1, {**still, "gap": "resolved", "missed": (.1, 0.0)}, (None, "unexplained_view_motion_away_from_start"))):
+            follow = FollowController(self.client, self.config)
+            follow.planner.ledger["pan"] = away
+            follow._guard(camera)
+            self.assertEqual((follow.no_follow, follow.uncertain), expected, (away, camera))
+            follow.ledger.clear()
+
     async def test_rejected_step_is_uncertain(self):
         self.ws.reject_pan = True
         result, _ = await self.session()

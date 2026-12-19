@@ -189,10 +189,12 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
             elif inference_count > 1:
                 camera_summary["unknown_frames"] += 1
             moving = camera.get("moving") if camera else None
-            if moving is not previous_moving and inference_count > 1:
+            gap = camera.get("gap") if camera else None
+            if (moving is not previous_moving or gap) and inference_count > 1:
                 # Our own steps, or view motion this service did not command: native tracking, wind, a scene change.
                 log("camera_motion", moving=moving, shift=camera.get("shift") if camera else None,
-                    response=camera.get("response") if camera else None)
+                    response=camera.get("response") if camera else None,
+                    **({"gap": gap, "missed": camera.get("missed"), "jump": camera.get("jump")} if gap else {}))
                 previous_moving = moving
 
         async def return_home():

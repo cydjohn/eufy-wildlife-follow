@@ -39,12 +39,12 @@ At night the stream stays open anyway while Eufy records the clip, and stopping 
 Following is off unless `WILDLIFE_FOLLOW=1`. It also stays off unless the bridge reports the verified versions (server 3.1.0, driver 4.1.0).
 
 - **Pan only, by a measured step.** One S340 pan step moves the image by about 11.8% of its width; that value is built in. Any other camera follows only after you measure its step with `ptz-probe` and set `WILDLIFE_PAN_STEP`; until then it logs `follow_mode` as `pan_step_unmeasured` and only observes. Tilt is used only after you measure it with `ptz-probe --axis tilt`.
-- **Write before send.** Every step goes into a durable ledger before it is sent. Afterwards, the measured shift of the whole frame must match the expected size and direction.
+- **Write before send.** Every step goes into a durable ledger before it is sent. Afterwards, the measured shift of the whole frame must match the expected size and direction. If a frame during the turn cannot be measured, the views before and after it are compared directly; if that gives no clear match either, the step does not count as verified.
 - **Limits.** At most 16 forward steps per session, and at most 5 steps away from the start view.
 - **People.** A native person event from the camera means no forward steps in that session.
 - **Movement alone is not enough.** A track seen only by movement, never by the model (insects, rain), never turns the camera.
 - **A box alone is not enough either.** A model box must also have moved (4% of the width, not counting our own pans) before the first step, unless the model scores it 0.85 or more. Under infrared, fixed objects such as stumps or a rain hood's edge can score as "animal", up to about 0.7.
-- **Let one tracker drive.** If the camera's own motion tracking turns it during a session, the service stops following for that session. On a camera whose native tracking reacts to animals or rain (the E42 does; the S340 mostly reacts to people), turn native tracking off in the Eufy app.
+- **Let one tracker drive.** If the camera's own motion tracking turns it during a session, the service stops following for that session. On a camera whose native tracking reacts to animals or rain (the E42 does; the S340 mostly reacts to people), turn native tracking off in the Eufy app. A single frame that seems to jump by more than 20% is treated as a change of picture (infrared, exposure), not as a turn.
 - **Failed checks.** If a step does not check out, the position is no longer known, so the session stops sending steps and does not try to return. The next session treats wherever the camera points as its new start. `ptz-ledger-clear` exists for manual recovery.
 
 The service never writes camera settings and never sends `ROTATE360`, presets or calibration. When following is off, it sends no movement commands at all.

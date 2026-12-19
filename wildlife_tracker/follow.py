@@ -180,12 +180,26 @@ class FollowController:
     def _guard(self, camera):
         if any(name in PERSON_EVENTS and at >= self.since for at, name in self.client.device_events):
             self._stop_following("person_present_native_tracking")
-        if (camera or {}).get("moving") and self.planner.pending is None:
-            # Not our step: native tracking, wind or a scene change moved the view.
+        if self._foreign_motion(camera):
+            # Not our step: native tracking or wind moved the view.
             if self.moved:
                 self._mark_uncertain("unexplained_view_motion_away_from_start")
             else:
                 self._stop_following("unexplained_view_motion")
+
+    def _foreign_motion(self, camera):
+        """Whether the view moved, or may have moved, without a step of ours."""
+        camera = camera or {}
+        if self.planner.pending is not None:
+            return False
+        if camera.get("moving") or camera.get("missed"):
+            return True
+        if camera.get("jump"):
+            # The picture changed at once (infrared, exposure). Without a match between the views before
+            # and after it, only a view at the start can go on: there is no way back to lose.
+            log("scene_change", gap=camera.get("gap"), offset=self.offset, tilt=self.tilt)
+            return camera.get("gap") == "unresolved" and self.moved
+        return False
 
     async def _drive(self, decision, now, camera, returning):
         was_pending = self.planner.pending is not None
@@ -243,7 +257,7 @@ class FollowController:
             self.ledger.clear()
             self.return_verified = True
             return True
-        if (camera or {}).get("moving") and self.planner.pending is None:
+        if self._foreign_motion(camera):
             self._mark_uncertain("unexplained_view_motion_during_return")
             self.return_verified = False
             return True

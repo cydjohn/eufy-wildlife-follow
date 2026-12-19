@@ -18,10 +18,11 @@ Native settings are read, never written.
 import asyncio
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .core import CommandRejected, Marker, ProtocolError, connect, guarded_start, guarded_stop, log, status
-from .motion import CameraMotion, prepare
+from .follow import MOTION_TIMEOUTS
+from .motion import CameraMotion, prepare, view_shift
 from .supervised import inspect_selected, utc_now
 from .vision import Decoder, HEIGHT, WIDTH
 
@@ -68,9 +69,13 @@ def compare(before, after):
     """Direct shift between two prepared views; None when not measurable."""
     if before is None or after is None:
         return None
-    motion = CameraMotion()
-    motion.update(before)
-    return motion.update(after)["shift"]
+    direct = view_shift(before, after)
+    if direct is None:
+        # Beyond the direct match's reach (about 0.25); whole steps may be larger than one frame's motion.
+        motion = CameraMotion(maximum_shift=.5)
+        motion.update(before)
+        return motion.update(after)["shift"]
+    return tuple(round(v, 4) for v in direct)
 
 
 class View:
@@ -178,6 +183,7 @@ async def await_confirm(view, confirm, word, seconds, deadline):
 async def measure(view, sent_at, limits, deadline):
     onset = last_moving = None
     still = unknown = frames = 0
+    pending_gap = lost_gap = False
     integrated = [0.0, 0.0]
     outcome = None
     while outcome is None:
@@ -188,10 +194,13 @@ async def measure(view, sent_at, limits, deadline):
         elapsed = at - sent_at
         if motion["shift"] is None:
             unknown += 1
+            pending_gap = True
             still = 0  # Cannot confirm settling through an unmeasurable frame.
         else:
             integrated = [a + b for a, b in zip(integrated, motion["shift"])]
-            if motion["moving"]:
+            lost_gap = lost_gap or motion.get("gap") == "unresolved"
+            pending_gap = pending_gap and motion.get("gap") is None
+            if motion["moving"] or (motion.get("missed") and onset is None):
                 onset = elapsed if onset is None else onset
                 last_moving = elapsed
                 still = 0
@@ -203,7 +212,7 @@ async def measure(view, sent_at, limits, deadline):
             outcome = "no_measurable_motion"
         elif onset is not None and elapsed >= limits.settle_seconds:
             outcome = "unsettled"
-    return {"outcome": outcome, "frames": frames, "unknown_frames": unknown,
+    return {"outcome": outcome, "frames": frames, "unknown_frames": unknown, "unresolved": pending_gap or lost_gap,
             "onset_seconds": round(onset, 3) if onset is not None else None,
             "motion_seconds": round(last_moving - onset, 3) if onset is not None else None,
             "integrated_shift": [round(v, 4) for v in integrated]}
@@ -244,6 +253,11 @@ async def ptz_probe(config, *, confirm=None, limits=None, axis="pan"):
     try:
         pre = await inspect_selected(client, config)
         report["native_motion_tracking"] = pre["settings"]["motionTracking"]
+        # A slow camera must not pass for one at its limit: E42 steps have started up to 5.5 s after the command.
+        slow = MOTION_TIMEOUTS.get(pre.get("model"))
+        if slow:
+            limits = replace(limits, onset_seconds=max(limits.onset_seconds, slow),
+                             settle_seconds=max(limits.settle_seconds, slow + 4))
         if pre["versions_verified"] is not True:
             raise ProtocolError("WS/client versions differ from the inspected ones")
         if pre["driver_connected"] is not True or pre["push_connected"] is not True:
@@ -305,6 +319,8 @@ async def ptz_probe(config, *, confirm=None, limits=None, axis="pan"):
                 return "device_error_result"
             if step["outcome"] != "settled":
                 return step["outcome"]
+            if step["direct_shift"] is None:
+                return "step_not_measurable"
             if step.get("matches_assumed_direction") is False:
                 return "unexpected_direction"
             return None
@@ -333,8 +349,8 @@ async def ptz_probe(config, *, confirm=None, limits=None, axis="pan"):
                     break
                 step = await step_once("up", DIRECTIONS["up"])
                 if (step["ack"] == "accepted" and step.get("command_result") in (0, None)
-                        and step["outcome"] == "no_measurable_motion" and step["unknown_frames"] == 0):
-                    # Accepted, every frame measurable and still: the mechanical upper limit.
+                        and step["outcome"] == "no_measurable_motion" and not step["unresolved"]):
+                    # Accepted, every frame measurable (or matched across the gap) and still: the mechanical upper limit.
                     report["upper_limit_reached"] = True
                     break
                 reason = failed(step)
