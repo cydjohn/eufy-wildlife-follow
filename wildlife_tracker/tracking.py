@@ -175,6 +175,7 @@ class AnimalTracker:
                 # Smoothed position in the current view (0–1), logged for where-animals-go statistics.
                 "center": [round(v, 3) for v in target["center"]] if target else None,
                 "speed": round(target["speed"], 3) if target else None,  # sideways, widths/s
+                "aim": round(target["aim"], 3) if target else None,  # predicted place, from the centre
                 "horizontal": {-1: "left", 0: "center", 1: "right"}[direction[0]],
                 "vertical": {-1: "up", 0: "center", 1: "down"}[direction[1]],
                 "control_enabled": False, "return_home": "blocked_unverified"}
@@ -260,7 +261,7 @@ class AnimalTracker:
             self.target = {**chosen, "id": self.sequence, "last_seen": observed_at,
                            "raw_center": chosen["center"], "origin": chosen["center"],
                            "model_best": chosen["model_score"], "matched": 1, "updates": 1,
-                           "tally": dict(chosen["votes"]), "track": [(observed_at, chosen["center"][0])], "speed": 0.0, "tilt_since": None,
+                           "tally": dict(chosen["votes"]), "track": [(observed_at, chosen["center"][0])], "speed": 0.0, "aim": 0.0, "tilt_since": None,
                            "areas": {"motion" if chosen["label"] == MOTION_LABEL else "model": chosen["area"]}}
             self.hits, self.confirmed, self.held = 1, False, False
             return self._output("ACQUIRING", "confirming_target")
@@ -316,7 +317,8 @@ class AnimalTracker:
             return self._output("TRACKING", "awaiting_travel")
         speed = self.target["speed"] = self._speed()
         lead = max(-p.maximum_lead, min(p.maximum_lead, speed * p.lead_seconds))
-        self.axes = (self._axis(center[0] + lead - .5, self.axes[0]), self._axis(center[1] - .5, self.axes[1]))
+        self.target["aim"] = center[0] + lead - .5
+        self.axes = (self._axis(self.target["aim"], self.axes[0]), self._axis(center[1] - .5, self.axes[1]))
         direction = self.axes
         if direction[1] == 0:
             self.target["tilt_since"] = None

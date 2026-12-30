@@ -382,6 +382,82 @@ class ClosedLoopStepTests(unittest.TestCase):
         self.assertEqual(planner.plan(move(), 3.0, STILL)["reason"], "step")
 
 
+
+class PairedStepTests(unittest.TestCase):
+    """Two pan commands in a row. S340, 2026-12-29: 0.5 s apart moved 0.235 in one go, 0 s apart only 0.118."""
+    FAST = {"action": "move", "horizontal": "left", "vertical": "center", "speed": -.06, "aim": -.3}
+
+    def start(self, decision=None, **policy):
+        planner = StepPlanner(StepPolicy(burst_spacing=.5, **policy))
+        return planner, planner.plan(decision or self.FAST, 0, STILL)
+
+    def feed(self, planner, shifts, start, decision=None, step=1 / 3):
+        """Frames after `start`; returns (reasons, seconds of the last frame)."""
+        reasons, now = [], start
+        for dx in shifts:
+            now += step
+            camera = {"shift": (dx, 0), "moving": abs(dx) >= .02, "response": .9}
+            reasons.append(planner.plan(decision or {"action": "none"}, now, camera)["reason"])
+        return reasons, now
+
+    def test_second_command_follows_after_the_spacing_and_both_are_verified(self):
+        planner, first = self.start()
+        self.assertEqual(first["command"]["label"], "left")
+        self.assertIsNone(planner.plan({"action": "none"}, .33, STILL)["command"])  # too early: it would be lost
+        second = planner.plan({"action": "none"}, .67, STILL)
+        self.assertEqual((second["reason"], second["command"]["label"], second["ledger"]["pan"]), ("second_step", "left", -2))
+        reasons, _ = self.feed(planner, (0, 0, .08, .1, .055, 0, 0), .67)
+        self.assertNotIn("second_step", reasons)
+        self.assertIsNone(planner.pending)
+        self.assertEqual((planner.locked, planner.ledger["pan"], planner.measured["steps"]), (None, -2, 2))
+
+    def test_a_pause_between_the_two_motions_is_not_the_end(self):
+        planner, _ = self.start()
+        planner.plan({"action": "none"}, .67, STILL)
+        reasons, now = self.feed(planner, (0, 0, .118, 0, 0), .67)
+        self.assertEqual(reasons[-1], "awaiting_second_step")
+        self.feed(planner, (.118, 0, 0), now)
+        self.assertEqual((planner.pending, planner.locked, planner.ledger["pan"]), (None, None, -2))
+
+    def test_a_lost_second_step_is_counted_as_one_and_not_tried_again(self):
+        planner, _ = self.start()
+        planner.plan({"action": "none"}, .67, STILL)
+        _, now = self.feed(planner, (0, 0, .118) + (0,) * 12, .67)
+        self.assertEqual((planner.pending, planner.locked, planner.ledger["pan"]), (None, None, -1))
+        self.assertEqual(planner.plan(self.FAST, now + .3, STILL)["reason"], "step")
+        self.assertIsNone(planner.plan({"action": "none"}, now + 1, STILL)["command"])
+
+    def test_no_second_command_once_the_view_moves_or_the_time_has_passed(self):
+        for camera, at in ((dict(STILL, shift=(.05, 0), moving=True), .67), (STILL, 1.6)):
+            planner, _ = self.start()
+            self.assertIsNone(planner.plan({"action": "none"}, at, camera)["command"])
+            self.assertIsNone(planner.plan({"action": "none"}, at + .33, STILL)["command"])
+            self.assertEqual(planner.ledger["pan"], -1)
+
+    def test_slow_near_returning_or_unmeasured_cameras_step_once(self):
+        slow, near = dict(self.FAST, speed=-.02), dict(self.FAST, aim=-.17)
+        back = dict(self.FAST, speed=.06)  # off to the left but walking back
+        for decision, policy in ((slow, {}), (near, {}), (back, {}), (self.FAST, {"max_net_steps": 1}),
+                                 (self.FAST, {"max_steps": 1})):
+            planner, first = self.start(decision, **policy)
+            self.assertIsNotNone(first["command"])
+            self.assertIsNone(planner.plan({"action": "none"}, .67, STILL)["command"])
+        planner = StepPlanner()
+        planner.plan(self.FAST, 0, STILL)
+        self.assertIsNone(planner.plan({"action": "none"}, .67, STILL)["command"])
+
+    def test_cancelled_pair_sends_no_second_command(self):
+        planner, _ = self.start()
+        planner.cancel_second()
+        self.assertIsNone(planner.plan({"action": "none"}, .67, STILL)["command"])
+        self.assertEqual(planner.ledger["pan"], -1)
+
+    def test_invalid_burst_policy_rejected(self):
+        for options in ({"burst_spacing": -1}, {"burst_spacing": 1.3}, {"burst_spacing": .5, "burst_window": 9}):
+            with self.assertRaises(ValueError):
+                StepPolicy(**options)
+
+
 class TriggerContextTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = fixtures.ObserverTests.asyncSetUp
     asyncTearDown = fixtures.ObserverTests.asyncTearDown

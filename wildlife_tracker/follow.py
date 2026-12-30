@@ -96,6 +96,11 @@ PAN_STEPS = {"T8170": .118, "SoloCam S340": .118}
 MOTION_TIMEOUTS = {"T8173": 7.0, "SoloCam E42": 7.0}
 
 
+# Seconds between two pan commands that the camera is known to carry out both (see StepPolicy.burst_spacing).
+# The E42 was never measured and moves up to 5 s after a command: single steps only.
+BURST_SPACINGS = {"T8170": .5, "SoloCam S340": .5}
+
+
 def pan_step(config):
     """This camera's measured pan step, or None when it was never measured."""
     return config.pan_step or PAN_STEPS.get(config.device_model)
@@ -121,6 +126,7 @@ class FollowController:
         self.planner = StepPlanner(policy or StepPolicy(
             expected_step=pan_step(config) or StepPolicy.expected_step,
             motion_timeout=MOTION_TIMEOUTS.get(config.device_model, StepPolicy.motion_timeout),
+            burst_spacing=BURST_SPACINGS.get(config.device_model, 0),
             tilt_enabled=config.tilt_step > 0, tilt_expected_step=config.tilt_step, max_up_steps=config.tilt_up_steps,
             max_steps=config.max_steps, max_net_steps=config.max_net_steps))
         self.ledger = Ledger(config.data_dir)
@@ -231,7 +237,8 @@ class FollowController:
             if self.planner.pending:
                 # The camera has its time to move from the acknowledgement, not from before the send.
                 self.planner.pending["sent"] = time.monotonic()
-            log("follow_step", label=plan["command"]["label"], offset=self.offset, tilt=self.tilt, returning=returning)
+            log("follow_step", label=plan["command"]["label"], offset=self.offset, tilt=self.tilt, returning=returning,
+                second=plan["reason"] == "second_step")
         return plan
 
     async def act(self, decision, now, camera):
@@ -243,6 +250,7 @@ class FollowController:
             return None
         if self.no_follow:
             decision = {"action": "none"}  # Still verify any pending step.
+            self.planner.cancel_second()
         return await self._drive(decision, now, camera, returning=False)
 
     def returning_needed(self):

@@ -135,6 +135,32 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.config.device_model = "T8170"
         self.assertEqual(FollowController(self.client, self.config).planner.policy.motion_timeout, 3.5)
 
+    def test_only_the_measured_camera_steps_twice_in_a_row(self):
+        for model, spacing in (("T8170", .5), ("T8173", 0)):
+            self.config.device_model = model
+            self.config.pan_step = .118
+            self.assertEqual(FollowController(self.client, self.config).planner.policy.burst_spacing, spacing)
+
+    async def test_paired_step_is_in_the_ledger_before_it_is_sent_and_a_person_stops_it(self):
+        self.config.device_model = "T8170"
+        fast = {"action": "move", "horizontal": "left", "vertical": "center", "speed": -.06, "aim": -.3}
+        still = {"shift": (0, 0), "moving": False}
+        for person in (False, True):
+            self.ws.directions.clear()
+            self.ledger.clear()
+            self.client.device_events.clear()
+            with patch("wildlife_tracker.follow.log"):
+                follow = FollowController(self.client, self.config)
+                now = time.monotonic()
+                await follow.act(fast, now, still)
+                self.assertEqual(self.ledger.read()["pan"], -1)
+                if person:
+                    self.client.device_events.append((time.monotonic(), "person detected"))
+                await follow.act({"action": "none"}, now + .8, still)
+            self.assertEqual(self.ws.directions, [1] if person else [1, 1])
+            self.assertEqual((self.ledger.read()["pan"], self.ledger.read()["state"]), (-1 if person else -2, "pending"))
+            self.assertEqual(follow.steps_sent, 1 if person else 2)
+
     def test_step_limits_come_from_config(self):
         self.config.max_steps, self.config.max_net_steps = 12, 4
         policy = FollowController(self.client, self.config).planner.policy

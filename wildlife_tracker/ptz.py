@@ -40,6 +40,12 @@ class StepPolicy:
     tilt_enabled: bool = False     # requires a measured tilt_expected_step
     tilt_expected_step: float = 0  # measured content shift per tilt step (normalized height); 0 = unknown
     max_up_steps: int = 0          # measured steps from the start view to the mechanical upper limit
+    # Two pan steps in a row for an animal one step cannot catch; 0 = never. The second command must be this
+    # long after the first: on the S340 (2026-12-29, once each) 0 s lost it, 0.5, 1.0 and 1.5 s did not.
+    burst_spacing: float = 0
+    burst_window: float = 1.2      # ...and not later than this: the first step shows from 1.4 s on
+    burst_speed: float = .045      # widths/s sideways; single steps manage about 0.04
+    burst_aim: float = 1.75        # expected steps between the centre and the predicted position
 
     def __post_init__(self):
         if (isinstance(self.tilt_expected_step, bool) or not isinstance(self.tilt_expected_step, (int, float))
@@ -47,6 +53,11 @@ class StepPolicy:
             raise ValueError("tilt_expected_step must be 0 (unknown) or a measured fraction below 0.5")
         if isinstance(self.max_up_steps, bool) or not isinstance(self.max_up_steps, int) or not 0 <= self.max_up_steps <= 8:
             raise ValueError("max_up_steps must be 0–8")
+        for value in (self.burst_spacing, self.burst_window, self.burst_speed, self.burst_aim):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError("Burst settings must be finite and not negative")
+        if self.burst_spacing and not self.burst_spacing < self.burst_window < self.motion_timeout:
+            raise ValueError("burst_spacing must be below burst_window, and that below motion_timeout")
         for value in (self.step_interval, self.motion_timeout, self.settle_timeout, self.expected_step,
                       self.step_tolerance, self.maximum_cross_axis):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -74,6 +85,7 @@ class StepPlanner:
         self.locked = None    # reason following stopped for this session
         self.up_limit = False # an UP step was accepted but the view provably did not move
         self.measured = None  # the last finished step's measured shift, for the caller to log once
+        self.burst_lost = False  # a second step in a row did not move the camera: single steps from then on
 
     def _output(self, reason, label=None):
         command = {"command": "device.pan_and_tilt", "direction": DIRECTIONS[label], "label": label} if label else None
@@ -92,7 +104,7 @@ class StepPlanner:
         pending["resolved"] += gap == "resolved"
         pending["unresolved"] += gap == "unresolved"
         seen = {"axis": pending["axis"], "frames": pending["frames"], "unknown_frames": pending["unknown"],
-                "resolved_gaps": pending["resolved"]}
+                "resolved_gaps": pending["resolved"], "commands": pending["count"]}
         if pending["onset"] is None:
             if moving or missed:  # missed: it moved during frames that could not be measured
                 pending["onset"] = now
@@ -125,19 +137,41 @@ class StepPlanner:
                 expected = p.expected_step if pending["axis"] == "pan" else p.tilt_expected_step
                 # The last step before the upper limit may stop part-way; accept down to 0.2× for UP.
                 floor = .2 if pending["axis"] == "tilt" and pending["delta"] < 0 else 1 - p.step_tolerance
-                low, high = expected * floor, expected * (1 + p.step_tolerance)
+                count = pending["count"]
+                if count == 2 and along < 1.5 * expected:
+                    if now - pending["sent"] <= p.motion_timeout:
+                        return "awaiting_second_step"  # still, but the second step may only be late
+                    # It never came: the camera is one step from where it was, not two.
+                    count, self.burst_lost = 1, True
+                    self.ledger[pending["axis"]] -= pending["delta"]
+                low, high = expected * (1.5 if count == 2 else floor), expected * count * (1 + p.step_tolerance)
                 self.pending = None
-                self.measured = {**seen, "along": round(along, 4), "across": round(across, 4),
+                self.measured = {**seen, "steps": count, "along": round(along, 4), "across": round(across, 4),
                                  "accepted": [round(low, 4), round(high, 4)]}
-                if not low <= along <= high or across > p.maximum_cross_axis:
+                if not low <= along <= high or across > p.maximum_cross_axis * count:
                     self.locked = "step_shift_mismatch"
                     return self.locked
                 return None
-            if now - pending["onset"] > p.settle_timeout:
+            # Two steps: the second one starts up to motion_timeout after its own command.
+            late = pending["sent"] + p.motion_timeout if pending["count"] == 2 else pending["onset"]
+            if now - max(pending["onset"], late) > p.settle_timeout:
                 self.measured = seen
                 self.locked = "step_not_settled"
                 return self.locked
         return "awaiting_step_motion" if pending["onset"] is None else "awaiting_step_settle"
+
+    def _wants_two(self, decision, delta):
+        """Whether one pan step would leave this animal behind, and there is room for two."""
+        p = self.policy
+        speed, aim = decision.get("speed") or 0, decision.get("aim") or 0
+        return bool(p.burst_spacing and p.closed_loop and not self.burst_lost
+                    and speed * delta >= p.burst_speed and aim * delta >= p.burst_aim * p.expected_step
+                    and self.steps + 2 <= p.max_steps and abs(self.ledger["pan"] + 2 * delta) <= p.max_net_steps)
+
+    def cancel_second(self):
+        """Following stopped between the two commands of a pair."""
+        if self.pending:
+            self.pending["second"] = False
 
     def plan(self, decision, now, camera=None, returning=False):
         """returning=True: a reverse step toward the session start, exempt from the session step budget."""
@@ -147,6 +181,17 @@ class StepPlanner:
             return self._output(self.locked)
         if self.pending:
             blocked = self._observe(now, camera)
+            if self.pending and self.pending["second"]:
+                waited = now - self.pending["sent"]
+                if returning or self.pending["onset"] is not None or waited > self.policy.burst_window:
+                    self.pending["second"] = False  # too late to be sure of it; one step is fine too
+                elif waited >= self.policy.burst_spacing:
+                    label, delta = self.pending["label"], self.pending["delta"]
+                    self.pending.update(second=False, count=2, sent=now)
+                    self.ledger["pan"] += delta
+                    self.steps += 1
+                    self.last_step = now
+                    return self._output("second_step", label)
             if blocked:
                 return self._output(blocked)
         if decision.get("action") != "move":
@@ -174,11 +219,13 @@ class StepPlanner:
             return self._output("not_toward_start")
         if abs(self.ledger[axis] + delta) > self.policy.max_net_steps:
             return self._output("excursion_budget")
+        second = not returning and axis == "pan" and self._wants_two(decision, delta)
         self.ledger[axis] += delta
         self.steps += 1
         self.last_step = now
         if self.policy.closed_loop:
-            self.pending = {"sent": now, "axis": axis, "delta": delta, "onset": None, "still": 0,
+            self.pending = {"label": label, "second": second, "count": 1,
+                            "sent": now, "axis": axis, "delta": delta, "onset": None, "still": 0,
                             "unmeasured": False, "shift": [0.0, 0.0], "frames": 0, "unknown": 0,
                             "resolved": 0, "unresolved": 0}
         return self._output("step", label)
