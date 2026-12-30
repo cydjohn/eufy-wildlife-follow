@@ -90,6 +90,8 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
     previous_moving = None
     night = False
     stream_end = None
+    last_target = last_frame = None
+    target_cut_off = False  # the stream ended by itself while an animal was in view
     client.last_stream = None
     try:
         if marker.exists():
@@ -153,6 +155,11 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
 
         feed_task = asyncio.create_task(feeder())
 
+        def patience():
+            """Seconds to wait for a picture: short while an animal was just in view."""
+            watching = last_target is not None and time.monotonic() - last_target < config.target_loss_seconds
+            return min(config.frame_seconds, config.stall_seconds) if watching else config.frame_seconds
+
         async def next_frame(until):
             """The next decoded frame, or None at `until`. NoVideo once the camera stops sending;
             other feeder/reader failures propagate."""
@@ -160,7 +167,7 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                 await feed_task
             if client.reader_task.done():
                 raise ConnectionError("WS reader stopped during stream")
-            frame_task = asyncio.create_task(decoder.frame(max(.01, min(config.frame_seconds, until - time.monotonic()))))
+            frame_task = asyncio.create_task(decoder.frame(max(.01, min(patience(), until - time.monotonic()))))
             try:
                 done, _ = await asyncio.wait({frame_task, feed_task, client.reader_task},
                                              timeout=max(0, until - time.monotonic()),
@@ -222,7 +229,6 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
             log("follow_return", verified=follow.return_verified, offset=follow.offset)
 
         started = time.monotonic()
-        last_target = None
         limit = duration or config.session_seconds
         deadline = started + limit
         extended = waited_out = had_target = False
@@ -234,11 +240,14 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
                     raise  # nothing was ever decoded: a failed session
                 # The camera ended its stream (usually with its own clip), at whatever point of the session.
                 stream_end = error.reason
-                log("video_ended", reason=stream_end, seconds=round(time.monotonic() - started, 1))
+                target_cut_off = last_target is not None and last_frame - last_target < config.target_loss_seconds
+                log("video_ended", reason=stream_end, seconds=round(time.monotonic() - started, 1),
+                    target_in_view=target_cut_off)
                 break
             if frame is None:
                 break
             frame_count += 1
+            last_frame = time.monotonic()
             if frame_count == 1:
                 timings["first_decoded_frame_seconds"] = round(time.monotonic() - acquiring, 3)
             if detector:
@@ -334,7 +343,7 @@ async def collect_stream(client, config, *, detector=None, duration=None, keep_d
             log("night_hold", seconds=round(time.monotonic() - held, 1), ended=ended)
             stream_end = ended
         return {"frames": frame_count, "inferences": inference_count, "detections": detection_count, "skipped": False,
-                "night": night,
+                "night": night, "target_cut_off": target_cut_off,
                 "labels": labels, "camera_motion": camera_summary if detector else None,
                 "tracking_proposals": proposal_count, "planned_steps": planned_steps,
                 "control_enabled": follow is not None, "follow": follow.summary() if follow else None,
@@ -554,31 +563,37 @@ async def _run(config, action, capture_seconds, show_serials, models):
                     log("session_skipped_low_battery", minimum=config.min_battery, **device)
                     journal.write("session_skipped_low_battery", minimum=config.min_battery, **device)
                     continue
-                client.last_stream = None
                 log("state", value="TRIGGERED")
-                try:
-                    log("state", value="OBSERVING")
-                    detector = await models.acquire() if models else Detector(config.model_path, config.confidence)
-                    follow = FollowController(client, config, since=triggered - 5) if unavailable is None else None
-                    outcome = await collect_stream(client, config, detector=detector, keep_detector=models is not None,
-                                                   follow=follow)
-                    trigger = trigger_context(client.device_events, triggered - 5)
-                    log("session_complete", **outcome, trigger=trigger, device=device, warm_model=models is not None)
-                    journal.write("session_complete", started=round(time.time() - (time.monotonic() - triggered), 3),
-                                  **outcome, trigger=trigger, device=device, stream=client.last_stream)
-                except Exception as error:
-                    log("session_failed", error=type(error).__name__)
-                    journal.write("session_failed", error=type(error).__name__,
-                                  started=round(time.time() - (time.monotonic() - triggered), 3), device=device,
-                                  stream=getattr(client, "last_stream", None))
-                    if models and not isinstance(error, NoVideo):
-                        models.close()  # A fresh worker is loaded at the next acquire.
-                if marker.exists() and not client.closed:
-                    # An unanswered start or an unconfirmed stop: resolve it now, not at the next animal.
+                for resumed in range(config.resume_streams + 1):
+                    client.last_stream = None
+                    outcome = {}
+                    began = time.monotonic()
                     try:
-                        await finish_cleanup(reconcile(client, marker, config.serial, stop=True))
-                    except ProtocolError as error:
-                        log("ownership_reconciliation_refused", error=type(error).__name__)
+                        log("state", value="OBSERVING", **({"resumed": resumed} if resumed else {}))
+                        detector = await models.acquire() if models else Detector(config.model_path, config.confidence)
+                        follow = FollowController(client, config, since=triggered - 5) if unavailable is None else None
+                        outcome = await collect_stream(client, config, detector=detector, keep_detector=models is not None,
+                                                       follow=follow)
+                        trigger = trigger_context(client.device_events, triggered - 5)
+                        log("session_complete", **outcome, resumed=resumed, trigger=trigger, device=device,
+                            warm_model=models is not None)
+                        journal.write("session_complete", started=round(time.time() - (time.monotonic() - began), 3),
+                                      **outcome, resumed=resumed, trigger=trigger, device=device, stream=client.last_stream)
+                    except Exception as error:
+                        log("session_failed", error=type(error).__name__)
+                        journal.write("session_failed", error=type(error).__name__,
+                                      started=round(time.time() - (time.monotonic() - began), 3), resumed=resumed,
+                                      device=device, stream=getattr(client, "last_stream", None))
+                        if models and not isinstance(error, NoVideo):
+                            models.close()  # A fresh worker is loaded at the next acquire.
+                    if marker.exists() and not client.closed:
+                        # An unanswered start or an unconfirmed stop: resolve it now, not at the next animal.
+                        try:
+                            await finish_cleanup(reconcile(client, marker, config.serial, stop=True))
+                        except ProtocolError as error:
+                            log("ownership_reconciliation_refused", error=type(error).__name__)
+                    if not outcome.get("target_cut_off") or marker.exists() or client.closed:
+                        break  # otherwise the animal is still about: look again at once, without the cooldown
                 while not client.events.empty():
                     client.events.get_nowait()
                 log("state", value="COOLDOWN")

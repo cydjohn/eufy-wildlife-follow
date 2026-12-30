@@ -143,13 +143,76 @@ class TrackingTests(unittest.TestCase):
         self.assertTrue(any(s["action"] == "move" and s["horizontal"] == "left" for s in states))
 
     def test_dead_zone_hysteresis_suppresses_boundary_jitter(self):
-        tracker = self.tracker()
+        tracker = self.tracker(minimum_speed=1)  # hysteresis alone; the lead has its own tests
         self.acquire(tracker, animal(.67))
         # Stay moving until entering the smaller inner zone.
         self.assertNotEqual(tracker.update([animal(.60)], 1)["action"], "stop")
         self.assertEqual(tracker.update([animal(.57)], 1.33)["action"], "stop")
         for i, x in enumerate((.59, .64, .60, .64)):
             self.assertEqual(tracker.update([animal(x)], 1.66 + i * .33)["action"], "none")
+
+    def walk(self, start, speed, y=.5, frames=12, camera=None, **options):
+        tracker = self.tracker(**options)
+        return [tracker.update([animal(start + speed * i / 3, y, area=.02)], i / 3, camera=camera)
+                for i in range(frames)]
+
+    def test_a_walking_animal_is_led(self):
+        # 2026-12-29 03:46: 0.04 widths/s to the left; the pan used to wait for x < 0.35.
+        still = {"shift": (0, 0), "moving": False}
+        led = next(i for i, d in enumerate(self.walk(.47, -.04, camera=still)) if d["action"] == "move")
+        unled = next(i for i, d in enumerate(self.walk(.47, -.04, camera=still, frames=20, minimum_speed=1))
+                     if d["action"] == "move")
+        self.assertLessEqual(led, 5)
+        self.assertGreaterEqual(unled - led, 5)  # 3 fps: more than 1.5 s earlier
+
+    def test_walking_back_to_the_centre_needs_no_step(self):
+        reasons = {d["reason"] for d in self.walk(.32, .06, frames=6)[3:]}
+        self.assertEqual(reasons, {"inside_dead_zone"})
+
+    def test_sideways_walk_postpones_tilt_unless_the_animal_is_nearly_out(self):
+        low = self.walk(.55, -.025, y=.68, frames=5)
+        self.assertEqual(low[-1]["reason"], "walking_sideways")
+        self.assertFalse(any(d["action"] == "move" for d in low[3:]))
+        out = self.walk(.55, -.025, y=.85, frames=5, proposal_interval=.1)
+        self.assertEqual((out[-1]["action"], out[-1]["vertical"]), ("move", "down"))
+
+    def test_a_dip_while_setting_off_does_not_spend_a_tilt(self):
+        # 2026-12-29 03:46, recording: y passed 0.65 a second before the deer visibly walked left.
+        path = [(.46, .62)] * 5 + [(.47, .65), (.46, .68), (.44, .68), (.41, .69), (.41, .69), (.38, .69), (.36, .69)]
+        tracker = self.tracker()
+        moves = [(d["horizontal"], d["vertical"]) for d in
+                 (tracker.update([animal(x, y, area=.05)], i / 3) for i, (x, y) in enumerate(path)) if d["action"] == "move"]
+        self.assertEqual(moves[0][0], "left")
+
+    def test_a_still_animal_low_in_the_picture_gets_its_tilt(self):
+        tracker = self.tracker()
+        decisions = [tracker.update([animal(.5, .7)], i / 3) for i in range(9)]
+        first = next(i for i, d in enumerate(decisions) if d["action"] == "move")
+        self.assertEqual(decisions[first]["vertical"], "down")
+        self.assertEqual(decisions[first - 1]["reason"], "confirming_tilt")
+
+    def test_jitter_and_one_wrong_box_are_no_speed(self):
+        tracker = self.tracker()
+        for i in range(30):
+            d = tracker.update([animal(.6 + (.015, -.015, 0, .01, -.01)[i % 5])], i / 3)
+            self.assertEqual((d["speed"], d["action"]), (0, "none"))
+        self.assertEqual(tracker.update([animal(.45)], 10)["speed"], 0)
+
+    def test_our_own_pan_is_no_speed(self):
+        tracker = self.tracker()
+        x, speeds = .7, []
+        for i in range(15):
+            shift = (-.04, 0) if 6 <= i < 9 else (0, 0)
+            x += shift[0]
+            speeds.append(tracker.update([animal(x)], i / 3, camera={"shift": shift, "moving": bool(shift[0])})["speed"])
+        self.assertEqual(set(speeds), {0})
+
+    def test_unknown_view_motion_forgets_the_speed(self):
+        tracker = self.tracker()
+        for i in range(6):
+            tracker.update([animal(.5 - .013 * i)], i / 3, camera={"shift": (0, 0), "moving": False})
+        self.assertLess(tracker.target["speed"], 0)
+        self.assertEqual(tracker.update([animal(.42)], 2, camera={"shift": None, "moving": None})["speed"], 0)
 
     def test_reversal_passes_through_stop(self):
         tracker = self.tracker(association_distance=.5)

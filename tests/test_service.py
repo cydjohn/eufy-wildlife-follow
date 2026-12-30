@@ -178,6 +178,61 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.count(calls, "session_complete"), 1)
         self.assertFalse(self.marker.exists())
 
+    async def stalled_service(self, labels, seconds=2.5, **settings):
+        """One wake; the camera sends a short clip and then nothing. `labels`: found in every frame."""
+        self.ws.video_payload = synthetic_h264()
+        self.config.session_seconds, self.config.frame_seconds, self.config.stall_seconds = 30, 30, .3
+        self.config.cooldown_seconds = 60
+        for key, value in settings.items():
+            setattr(self.config, key, value)
+
+        class Watcher(FakeDetector):
+            async def result(self, timeout):
+                found = await super().result(timeout)
+                return found if labels else []
+        async def connect_existing(_):
+            return self.client
+        with patch("wildlife_tracker.__main__.connect", connect_existing), \
+             patch("wildlife_tracker.__main__.Detector", Watcher), \
+             patch("wildlife_tracker.__main__.log") as recorded:
+            task = asyncio.create_task(run(self.config, "run"))
+            await asyncio.sleep(.05)
+            self.wake()
+            await asyncio.sleep(seconds)
+            states = [c.kwargs["value"] for c in recorded.call_args_list if c.args[0] == "state"]
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return states, recorded.call_args_list
+
+    async def test_stream_stalling_on_an_animal_is_reopened_once_without_cooldown(self):
+        # 2026-12-29 03:46: the stream died as a deer trotted off, then 8 s + 30 s of cooldown.
+        states, calls = await self.stalled_service(labels=True, seconds=4)
+        self.assertEqual(states[-4:], ["TRIGGERED", "OBSERVING", "OBSERVING", "COOLDOWN"])
+        self.assertEqual(self.ws.commands.count("device.start_livestream"), 2)  # and no third
+        self.assertEqual(self.ws.commands.count("device.stop_livestream"), 2)
+        entries = self.journal()
+        self.assertEqual([(e["resumed"], e["target_cut_off"]) for e in entries], [(0, True), (1, True)])
+        self.assertGreaterEqual(entries[1]["started"], entries[0]["started"])
+        self.assertEqual(self.count(calls, "model_ready_warm"), 1)
+        self.assertFalse(self.ws.stream)
+        self.assertFalse(self.marker.exists())
+
+    async def test_a_stall_without_an_animal_keeps_the_long_wait(self):
+        states, _ = await self.stalled_service(labels=False, seconds=2)
+        self.assertEqual(states[-1], "OBSERVING")  # still waiting: frame_seconds, not stall_seconds
+        self.assertEqual(self.ws.commands.count("device.start_livestream"), 1)
+
+    async def test_resume_can_be_turned_off(self):
+        states, _ = await self.stalled_service(labels=True, seconds=2.5, resume_streams=0)
+        self.assertEqual(states[-1], "COOLDOWN")
+        self.assertEqual(self.ws.commands.count("device.start_livestream"), 1)
+
+    async def test_no_resume_while_the_old_stream_may_still_run(self):
+        self.ws.stop_lag = 100
+        await self.stalled_service(labels=True, seconds=3, stop_confirm_seconds=.2)
+        self.assertEqual(self.ws.commands.count("device.start_livestream"), 1)
+        self.assertTrue(self.marker.exists())
+
     async def test_missing_video_keeps_the_warm_worker(self):
         # The camera failed, not the model; reloading it would delay the next session.
         self.config.startup_seconds, self.config.late_start_seconds = .1, .1

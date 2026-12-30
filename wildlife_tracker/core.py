@@ -137,6 +137,12 @@ class Config:
     # then they run until it has been gone target_loss_seconds, at most this long from stream start.
     # 2026-12-10 15:57: the 30 s cap sent the E42 home while the deer it had just followed stood there.
     animal_hold_seconds: float = 130
+    # With an animal just in view, a picture missing this long ends the stream (frame_seconds otherwise);
+    # the bridge itself gives a stream up after 5 s without data. A stream that ended by itself on an
+    # animal is reopened at once, without the cooldown, this many times per trigger.
+    # 2026-12-29 03:46: the S340 stream died as a deer trotted off; 8 s + 30 s cooldown watched nothing.
+    stall_seconds: float = 5
+    resume_streams: int = 1
     status_seconds: float = 3600  # device status sample interval (status.jsonl, written only on change)
     # Dead-man's-switch heartbeat (health.py); empty URL = off. URLs are secrets and never logged.
     heartbeat_url: str = ""
