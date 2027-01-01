@@ -70,6 +70,14 @@ class TrackingPolicy:
     # Before its speed is known the animal is not aimed at, for at most this long. 2026-12-31 both S340
     # sessions began with a step the wrong way, sent one frame before the speed showed a deer walking in.
     speed_wait_seconds: float = 1.5
+    # Several animals. Those that fit in one picture are followed as a group, by its middle; where the
+    # target is one of two boxes close together it no longer matters which one. 2027-01-01 10:27 a herd
+    # held the camera back for 23 of 127 s because of exactly that question.
+    group_span: float = .5           # furthest apart (each axis) the animals of one group may be...
+    group_leave_span: float = .6     # ...and how far before one that belongs to it is left behind
+    companion_distance: float = .12  # furthest another animal's box may jump between two frames
+    companion_seconds: float = 1     # unseen for longer, it no longer counts
+    group_smoothing: float = .3      # a box that flickers must not swing the middle of the group
 
     def __post_init__(self):
         flags = ("motion_only_moves", "require_travel")
@@ -92,7 +100,9 @@ class TrackingPolicy:
                 or self.smoothing > 1 or self.maximum_area_ratio < 1
                 or self.maximum_camera_shift >= 1
                 or self.maximum_unseen_seconds < self.loss_seconds
-                or self.ambiguity_margin >= self.association_distance):
+                or self.ambiguity_margin >= self.association_distance
+                or not self.association_distance < self.group_span <= self.group_leave_span < 1
+                or self.group_smoothing > 1):
             raise ValueError("Invalid conservative tracking policy")
 
 
@@ -146,8 +156,9 @@ def candidates(detections, threshold, duplicate_distance=.03, motion_distance=.0
 class AnimalTracker:
     """Conservative single-target geometry, not identity recognition or PTZ control.
 
-    Uncertain crossing/occlusion pauses movement proposals. No return command,
-    duration, angle, serial or camera connection exists in this policy.
+    One animal is the target; others near it only move the point that is aimed at, to the
+    middle of the group. No return command, duration, angle, serial or camera connection
+    exists in this policy.
     A measured whole-frame shift (motion.CameraMotion) moves the stored target
     with the view, so camera motion from any controller does not break the
     association; while the view is moving, no new move is proposed.
@@ -155,6 +166,7 @@ class AnimalTracker:
     def __init__(self, policy=None):
         self.policy = policy or TrackingPolicy()
         self.target = None
+        self.others = []  # further animals in view: each {"center", "origin", "best", "matched", "last_seen", "real", "joined"}
         self.sequence = 0
         self.last_update = None
         self.last_move = -math.inf
@@ -179,6 +191,7 @@ class AnimalTracker:
                 # Both [sideways, down]: picture widths/heights per second, and the predicted offset from the middle.
                 "speed": [round(v, 3) for v in target["speed"]] if target else None,
                 "aim": [round(v, 3) for v in target["aim"]] if target else None,
+                "group": target["group"] if target else None,  # animals aimed at together, 1 = the target alone
                 "horizontal": {-1: "left", 0: "center", 1: "right"}[direction[0]],
                 "vertical": {-1: "up", 0: "center", 1: "down"}[direction[1]],
                 "control_enabled": False, "return_home": "blocked_unverified"}
@@ -215,12 +228,58 @@ class AnimalTracker:
             # A walking animal is ahead of its smoothed position: take the line through the recent boxes.
             places = sorted(place[axis] + v * (now - t) for t, place in target["track"]) if v else ()
             place = (places[(len(places) - 1) // 2] + places[len(places) // 2]) / 2 if v else target["center"][axis]
-            offset = place + max(-p.maximum_lead, min(p.maximum_lead, v * p.lead_seconds)) - .5
+            offset = place + target["to_middle"][axis] + max(-p.maximum_lead, min(p.maximum_lead, v * p.lead_seconds)) - .5
             speed.append(v)
             aim.append(offset)
             direction.append((offset > p.centre_tolerance) - (offset < -p.centre_tolerance))
         target["speed"], target["aim"] = tuple(speed), tuple(aim)
         return tuple(direction)
+
+    def _sure(self, camera):
+        """Score from which an animal that stands still is believed."""
+        daylight = (camera or {}).get("grayscale") is False  # unknown counts as infrared
+        return self.policy.still_move_confidence_daylight if daylight else self.policy.still_move_confidence
+
+    def _watch_others(self, boxes, observed_at, sure):
+        """Keep count of the other animals, by the rules the target itself has to meet before a step."""
+        p = self.policy
+        self.others = [o for o in self.others if observed_at - o["last_seen"] < p.loss_seconds]
+        pairs = sorted(((math.dist(o["center"], box["center"]), i, j) for i, o in enumerate(self.others)
+                        for j, box in enumerate(boxes)), key=lambda pair: pair[0])
+        known, used = set(), set()
+        for distance, i, j in pairs:
+            if distance > p.companion_distance or i in known or j in used:
+                continue
+            known.add(i)
+            used.add(j)
+            other, box = self.others[i], boxes[j]
+            if distance > p.duplicate_distance:  # rather another box than a walk: not evidence of movement
+                other["origin"] = box["center"]
+            other.update(center=box["center"], best=max(other["best"], box["model_score"]),
+                         matched=other["matched"] + 1, last_seen=observed_at)
+            other["real"] = other["real"] or (other["matched"] >= p.confirm_frames and other["best"] >= p.move_confidence and (
+                not p.require_travel or other["best"] >= sure or math.dist(other["origin"], other["center"]) >= p.minimum_travel))
+        self.others += [{"center": box["center"], "origin": box["center"], "best": box["model_score"], "matched": 1,
+                         "last_seen": observed_at, "real": False, "joined": False}
+                        for j, box in enumerate(boxes) if j not in used and box["model_score"] >= p.acquire_confidence]
+
+    def _gather(self, observed_at):
+        """Point the aim at the middle of the animals that fit in one picture with the target."""
+        p, target = self.policy, self.target
+        here = target["raw_center"]
+        low, high, count = list(here), list(here), 1
+        for other in sorted(self.others, key=lambda o: (not o["joined"], math.dist(o["center"], here))):
+            wide = [max(h, c) - min(l, c) for l, h, c in zip(low, high, other["center"])]
+            other["joined"] = (other["real"] and observed_at - other["last_seen"] <= p.companion_seconds
+                               and max(wide) <= (p.group_leave_span if other["joined"] else p.group_span))
+            if other["joined"]:
+                low = [min(l, c) for l, c in zip(low, other["center"])]
+                high = [max(h, c) for h, c in zip(high, other["center"])]
+                count += 1
+        a = p.group_smoothing
+        target["to_middle"] = tuple(a * ((l + h) / 2 - c) + (1 - a) * old
+                                    for l, h, c, old in zip(low, high, here, target["to_middle"]))
+        target["group"] = count
 
     def update(self, detections, now, observed_at=None, camera=None):
         if (not math.isfinite(now) or (self.last_update is not None and now < self.last_update)):
@@ -239,7 +298,7 @@ class AnimalTracker:
         if self.target and (now - unseen_since >= self.policy.loss_seconds
                             or now - self.target["last_seen"] >= self.policy.maximum_unseen_seconds):
             lost = self._stop("LOST", "target_timeout")
-            self.target = None
+            self.target, self.others = None, []
             self.hits = 0
             self.confirmed = self.held = False
             return lost  # Do not switch to a different animal in the same update.
@@ -253,6 +312,9 @@ class AnimalTracker:
             for key in ("center", "raw_center", "origin"):
                 self.target[key] = tuple(v + d for v, d in zip(self.target[key], shift))
             self.target["track"] = [(t, (x + shift[0], y + shift[1])) for t, (x, y) in self.target["track"]]
+            for other in self.others:
+                for key in ("center", "origin"):
+                    other[key] = tuple(v + d for v, d in zip(other[key], shift))
         elif self.target and camera is not None:
             self.target["track"] = []  # the view may have moved: earlier positions no longer compare
         if now - observed_at > self.policy.maximum_result_age:
@@ -274,8 +336,11 @@ class AnimalTracker:
                            "model_best": chosen["model_score"], "matched": 1, "updates": 1,
                            "tally": dict(chosen["votes"]), "track": [(observed_at, tuple(chosen["center"]))],
                            "speed": (0.0, 0.0), "aim": (0.0, 0.0), "blind_since": observed_at,
+                           "to_middle": (0.0, 0.0), "group": 1,
                            "areas": {"motion" if chosen["label"] == MOTION_LABEL else "model": chosen["area"]}}
             self.hits, self.confirmed, self.held = 1, False, False
+            self.others = []
+            self._watch_others([c for c in available[1:] if c["label"] != MOTION_LABEL], observed_at, self._sure(camera))
             return self._output("ACQUIRING", "confirming_target")
 
         matches = []
@@ -294,9 +359,21 @@ class AnimalTracker:
         matches.sort(key=lambda pair: pair[0])
         if not matches:
             return self._hold("target_not_matched")
-        if len(matches) > 1 and matches[1][0] - matches[0][0] <= self.policy.ambiguity_margin:
-            return self._hold("ambiguous_targets")
-        chosen = matches[0][1]
+        # Two boxes about equally near: either will do, since both are part of what is aimed at.
+        close = [pair for pair in matches if pair[0] - matches[0][0] <= p.ambiguity_margin]
+        distance, chosen = next((pair for pair in close if pair[1]["label"] != MOTION_LABEL), close[0])
+        if len(close) > 1 and distance > p.duplicate_distance:
+            # Perhaps the other animal. Carry everything over to it, so that the change is neither a walk
+            # nor a speed, and the point aimed at stays where it was.
+            change = tuple(a - b for a, b in zip(chosen["center"], self.target["raw_center"]))
+            walked = math.dist(self.target["origin"], self.target["raw_center"]) >= p.minimum_travel
+            for key in ("center", "raw_center", "origin"):
+                self.target[key] = tuple(v + d for v, d in zip(self.target[key], change))
+            if not walked:  # boxes that merge and split again must not add up to a walk
+                self.target["origin"] = chosen["center"]
+            self.target["track"] = [(t, (x + change[0], y + change[1])) for t, (x, y) in self.target["track"]]
+            self.target["to_middle"] = tuple(v - d for v, d in zip(self.target["to_middle"], change))
+        self._watch_others([c for c in available if c is not chosen and c["label"] != MOTION_LABEL], observed_at, self._sure(camera))
         alpha = self.policy.smoothing
         center = tuple(alpha * v + (1 - alpha) * old for v, old in zip(chosen["center"], self.target["center"]))
         tally = self.target["tally"]
@@ -314,6 +391,7 @@ class AnimalTracker:
             self.target["blind_since"] = None
         elif self.target["blind_since"] is None:
             self.target["blind_since"] = observed_at
+        self._gather(observed_at)
         self.hits += 1
         needed = self.policy.resume_frames if self.confirmed else self.policy.confirm_frames
         if self.hits < needed:
@@ -328,9 +406,7 @@ class AnimalTracker:
         if self.target["model_best"] < p.move_confidence and not moving_animal:
             # Neither a confident model detection nor a persistent, travelling moving region yet.
             return self._output("TRACKING", "awaiting_confident_detection")
-        daylight = (camera or {}).get("grayscale") is False  # unknown counts as infrared
-        sure = p.still_move_confidence_daylight if daylight else p.still_move_confidence
-        if p.require_travel and travelled < p.minimum_travel and self.target["model_best"] < sure:
+        if p.require_travel and travelled < p.minimum_travel and self.target["model_best"] < self._sure(camera):
             # A confident box that has never moved (in scene coordinates) is not worth a step yet.
             return self._output("TRACKING", "awaiting_travel")
         if self.target["blind_since"] is not None and observed_at - self.target["blind_since"] < p.speed_wait_seconds:
@@ -345,7 +421,7 @@ class AnimalTracker:
 
     def finish(self):
         result = self._stop("ENDED", "session_ended")
-        self.target = None
+        self.target, self.others = None, []
         self.hits = 0
         self.confirmed = self.held = False
         return result

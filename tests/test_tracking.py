@@ -80,13 +80,73 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(result["target_id"], original)
         self.assertEqual(tracker.target["raw_center"], (.78, .5))
 
-    def test_crossing_ambiguity_stops_and_requires_fresh_confirmation(self):
+    def test_two_animals_close_together_do_not_hold_the_camera(self):
+        # 2027-01-01 10:27: which of two deer was the target cost 23 of 127 s.
         tracker = self.tracker()
-        self.acquire(tracker)
-        result = tracker.update([animal(.78), animal(.82)], 1)
-        self.assertEqual((result["reason"], result["action"]), ("ambiguous_targets", "stop"))
-        self.assertEqual(tracker.update([animal(.8)], 1.33)["action"], "none")
-        self.assertEqual(tracker.update([animal(.8)], 1.66)["action"], "move")
+        original = self.acquire(tracker)["target_id"]
+        for i in range(12):
+            result = tracker.update([animal(.76), animal(.84)], 1 + i / 3)
+            self.assertEqual((result["reason"], result["target_id"]), ("target_off_center", original))
+        self.assertEqual(result["group"], 2)
+        self.assertAlmostEqual(result["aim"][0], .3, delta=.01)  # between them, whichever one is the target
+
+    def test_a_box_changing_between_two_animals_is_neither_a_walk_nor_a_speed(self):
+        # Two fixed objects under infrared, every other frame boxed as one.
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        decisions = [tracker.update([animal(x, score=.67) for x in ((.72, .79) if i % 2 else (.755,))], i / 3)
+                     for i in range(60)]
+        self.assertFalse(any(d["action"] == "move" for d in decisions))
+        self.assertEqual({tuple(d["speed"]) for d in decisions}, {(0, 0)})
+        self.assertEqual(len({d["target_id"] for d in decisions}), 1)
+
+    def test_a_herd_that_fits_in_one_picture_is_centred_as_a_group(self):
+        tracker = self.tracker()
+        for i in range(30):  # the largest one stands right, two more to its left
+            result = tracker.update([animal(.7, area=.2), animal(.5), animal(.3)], i / 3)
+        self.assertEqual((result["group"], result["reason"]), (3, "centred"))
+
+    def test_scattered_animals_leave_the_first_target_alone(self):
+        tracker = self.tracker()
+        for i in range(30):
+            result = tracker.update([animal(.8, area=.2), animal(.2)], i / 3)
+        self.assertEqual((result["group"], result["horizontal"]), (1, "right"))
+        self.assertAlmostEqual(result["aim"][0], .3, delta=.01)
+
+    def test_an_animal_leaving_the_group_is_let_go_later_than_it_would_join(self):
+        tracker = self.tracker()
+        groups = {}
+        for i in range(70):
+            x = .65 - .01 * max(0, i - 10)  # walks away from the larger one at .75
+            groups[round(.75 - x, 2)] = tracker.update([animal(.75, area=.2), animal(x)], i / 3)["group"]
+        self.assertEqual((groups[.4], groups[.58], groups[.62]), (2, 2, 1))
+
+    def test_fixed_or_unsure_boxes_do_not_pull_the_group(self):
+        camera = {"shift": (0, 0), "moving": False, "grayscale": True}
+        tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+        for i in range(30):  # a deer walks, a stump scores 0.7 under infrared, and a bush 0.3
+            result = tracker.update([animal(.6 + .005 * i, area=.2, score=.9), animal(.4, score=.7), animal(.5, .7, score=.35)],
+                                    i / 3, camera=camera)
+        self.assertEqual(result["group"], 1)
+
+    def test_the_group_forgets_an_animal_that_left(self):
+        tracker = self.tracker()
+        for i in range(20):
+            tracker.update([animal(.7, area=.2), animal(.3)], i / 3)
+        self.assertEqual(tracker.target["group"], 2)
+        for i in range(20, 40):
+            result = tracker.update([animal(.7, area=.2)], i / 3)
+        self.assertEqual(result["group"], 1)
+        self.assertAlmostEqual(result["aim"][0], .2, delta=.01)
+
+    def test_the_group_moves_with_the_view(self):
+        tracker = self.tracker()
+        still = {"shift": (0, 0), "moving": False}
+        for i in range(12):
+            before = tracker.update([animal(.8, area=.2), animal(.6)], i / 3, camera=still)
+        tracker.update([animal(.66, area=.2), animal(.46)], 4, camera={"shift": (-.14, 0), "moving": True})
+        after = tracker.update([animal(.66, area=.2), animal(.46)], 4.34, camera=still)
+        self.assertEqual((before["group"], after["group"]), (2, 2))
+        self.assertAlmostEqual(before["aim"][0] - after["aim"][0], .14, delta=.01)
 
     def test_missing_frame_stops_without_immediate_target_switch(self):
         tracker = self.tracker()
@@ -119,7 +179,7 @@ class TrackingTests(unittest.TestCase):
         tracker = self.tracker()
         self.acquire(tracker)
         result = tracker.update([animal(.79, label="dog", score=.5), animal(.79, label="deer", score=.45)], 1)
-        self.assertNotEqual(result["reason"], "ambiguous_targets")
+        self.assertEqual(result["group"], 1)
         self.assertEqual(result["state"], "TRACKING")
 
     def test_low_scores_continue_but_never_start_or_move(self):

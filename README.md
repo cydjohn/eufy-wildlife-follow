@@ -18,7 +18,7 @@ camera event (motion / pet / radar)
   → start live stream (only if no one else is streaming)
   → FFmpeg 640×360 @ 3 FPS
   → MegaDetector: animal boxes      ─┐
-  → whole-frame motion estimate      ├→ tracker: one confirmed target, held across crossings
+  → whole-frame motion estimate      ├→ tracker: one confirmed target, plus the animals around it
   → moving-region detector          ─┘
   → follow (optional): one pan step at a time, each verified by measured view shift
   → target lost → step back to the start view → stop the stream it started
@@ -133,6 +133,7 @@ All settings live in `.env`; see [`.env.example`](.env.example). The ones you ar
 - The service starts a stream only when the camera is idle, and stops only the stream it started. Before each start it writes an ownership marker. If the outcome is ambiguous (no answer, lost connection, restart), the running service uses that marker to stop its own stream and confirm it, rechecking every minute while idle; new sessions wait until then. A stream without a marker is never stopped.
 - If a start is acknowledged but no video arrives, the bridge may still deliver the start once the camera connects. The service keeps watching for about two minutes, also across a reconnect or restart, and stops a stream that comes up late.
 - The goal is the animal in the middle of the picture. Before every step the service predicts where the animal will be when the step shows and when the next one would, about 3 s later, and takes the pan or tilt step that leaves it closest to the middle, or none. A still animal comes to rest within about two thirds of a step of the middle. One step takes about 3 s to show and verify, so a fast animal still runs ahead of the camera. When one walks away, the S340 can pan two steps 0.5 s apart and verifies them together; the E42 was not measured for this and never does.
+- With several animals, the largest and clearest one is the target and stays it. Others that fit in one picture with it (at most half the width and height apart) are centred together with it, by the middle of the group; scattered ones are ignored. Another animal counts only after it met the same tests as the target: three frames, and it walked or the model is sure of it.
 - If the stream dies while an animal is in view, it is reopened once at once, without the cooldown.
 - Streaming uses battery. Sessions are bounded, a cooldown follows each session, and low battery skips sessions.
 
