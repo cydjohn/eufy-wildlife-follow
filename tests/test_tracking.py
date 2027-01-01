@@ -21,8 +21,8 @@ class TrackingTests(unittest.TestCase):
 
     def acquire(self, tracker, value=None):
         value = animal() if value is None else value
-        outputs = [tracker.update([value], t) for t in (0, .33, .66)]
-        self.assertEqual([x["action"] for x in outputs[:2]], ["none", "none"])
+        outputs = [tracker.update([value], t) for t in (-.33, 0, .33, .66)]
+        self.assertEqual([x["action"] for x in outputs[:3]], ["none"] * 3)  # confirmed, then its speed measured
         return outputs[-1]
 
     def test_a_box_that_never_moves_never_turns_the_camera(self):
@@ -37,8 +37,18 @@ class TrackingTests(unittest.TestCase):
     def test_a_very_confident_still_animal_is_followed_without_travel(self):
         # 2026-12-10 15:57: a deer grazing still at the left edge, scored 0.97.
         tracker = AnimalTracker(TrackingPolicy(smoothing=1))
-        decisions = [tracker.update([animal(.14, .35, "animal", .97)], i / 3) for i in range(3)]
+        decisions = [tracker.update([animal(.14, .35, "animal", .97)], i / 3) for i in range(4)]
         self.assertEqual((decisions[-1]["reason"], decisions[-1]["horizontal"]), ("target_off_center", "left"))
+
+    def test_in_daylight_a_still_animal_needs_less_confidence(self):
+        # 2027-01-01 10:27: a deer stood at (0.79, 0.47) for two minutes, scored at most 0.80.
+        def run(score, grayscale):
+            tracker = AnimalTracker(TrackingPolicy(smoothing=1))
+            camera = {"shift": (0, 0), "moving": False, "grayscale": grayscale}
+            return [tracker.update([animal(.79, .47, "animal", score)], i / 3, camera=camera) for i in range(6)]
+        self.assertEqual((run(.8, False)[-1]["reason"], run(.8, False)[-1]["horizontal"]), ("target_off_center", "right"))
+        for score, grayscale in ((.8, True), (.8, None), (.57, False)):
+            self.assertEqual({d["reason"] for d in run(score, grayscale)[2:]}, {"awaiting_travel"})
 
     def test_travel_since_acquisition_unlocks_the_first_step(self):
         tracker = AnimalTracker(TrackingPolicy(smoothing=1))
@@ -142,61 +152,40 @@ class TrackingTests(unittest.TestCase):
         self.assertGreaterEqual(sum(s["state"] == "TRACKING" for s in states), 6)
         self.assertTrue(any(s["action"] == "move" and s["horizontal"] == "left" for s in states))
 
-    def test_dead_zone_hysteresis_suppresses_boundary_jitter(self):
-        tracker = self.tracker(minimum_speed=1)  # hysteresis alone; the lead has its own tests
-        self.acquire(tracker, animal(.67))
-        # Stay moving until entering the smaller inner zone.
-        self.assertNotEqual(tracker.update([animal(.60)], 1)["action"], "stop")
-        self.assertEqual(tracker.update([animal(.57)], 1.33)["action"], "stop")
-        for i, x in enumerate((.59, .64, .60, .64)):
-            self.assertEqual(tracker.update([animal(x)], 1.66 + i * .33)["action"], "none")
-
     def walk(self, start, speed, y=.5, frames=12, camera=None, **options):
         tracker = self.tracker(**options)
         return [tracker.update([animal(start + speed * i / 3, y, area=.02)], i / 3, camera=camera)
                 for i in range(frames)]
 
-    def test_a_walking_animal_is_led(self):
-        # 2026-12-29 03:46: 0.04 widths/s to the left; the pan used to wait for x < 0.35.
+    def test_a_walking_animal_is_aimed_at_where_it_will_be(self):
+        # 2026-12-29 03:46: 0.04 widths/s to the left; 2.5 s ahead of the last box, on both axes.
         still = {"shift": (0, 0), "moving": False}
-        led = next(i for i, d in enumerate(self.walk(.47, -.04, camera=still)) if d["action"] == "move")
-        unled = next(i for i, d in enumerate(self.walk(.47, -.04, camera=still, frames=20, minimum_speed=1))
-                     if d["action"] == "move")
-        self.assertLessEqual(led, 5)
-        self.assertGreaterEqual(unled - led, 5)  # 3 fps: more than 1.5 s earlier
+        last = self.walk(.47, -.04, camera=still)[-1]
+        self.assertAlmostEqual(last["speed"][0], -.04, places=3)
+        self.assertAlmostEqual(last["aim"][0], .47 - .04 * 11 / 3 - .04 * 2.5 - .5, places=2)
+        self.assertEqual(last["speed"][1], 0)
 
-    def test_walking_back_to_the_centre_needs_no_step(self):
-        reasons = {d["reason"] for d in self.walk(.32, .06, frames=6)[3:]}
-        self.assertEqual(reasons, {"inside_dead_zone"})
-
-    def test_sideways_walk_postpones_tilt_unless_the_animal_is_nearly_out(self):
-        low = self.walk(.55, -.025, y=.68, frames=5)
-        self.assertEqual(low[-1]["reason"], "walking_sideways")
-        self.assertFalse(any(d["action"] == "move" for d in low[3:]))
-        out = self.walk(.55, -.025, y=.85, frames=5, proposal_interval=.1)
-        self.assertEqual((out[-1]["action"], out[-1]["vertical"]), ("move", "down"))
-
-    def test_a_dip_while_setting_off_does_not_spend_a_tilt(self):
-        # 2026-12-29 03:46, recording: y passed 0.65 a second before the deer visibly walked left.
-        path = [(.46, .62)] * 5 + [(.47, .65), (.46, .68), (.44, .68), (.41, .69), (.41, .69), (.38, .69), (.36, .69)]
+    def test_no_aim_before_the_speed_is_known(self):
+        # 2026-12-31 09:46: the first step went right, a frame before the deer was seen walking left.
+        reasons = [d["reason"] for d in self.walk(.72, -.06, frames=5)]
+        self.assertEqual(reasons[2:4], ["measuring_speed", "centred"])
         tracker = self.tracker()
-        moves = [(d["horizontal"], d["vertical"]) for d in
-                 (tracker.update([animal(x, y, area=.05)], i / 3) for i, (x, y) in enumerate(path)) if d["action"] == "move"]
-        self.assertEqual(moves[0][0], "left")
+        blind = {"shift": None, "moving": None}  # no speed can ever be measured: aim at where it is
+        decisions = [tracker.update([animal(.8)], i / 3, camera=blind) for i in range(7)]
+        self.assertEqual((decisions[-1]["reason"], decisions[-1]["speed"]), ("target_off_center", [0, 0]))
+        self.assertLessEqual(decisions[-3]["aim"][0], 0)
 
-    def test_a_still_animal_low_in_the_picture_gets_its_tilt(self):
+    def test_an_animal_in_the_middle_is_left_alone(self):
         tracker = self.tracker()
-        decisions = [tracker.update([animal(.5, .7)], i / 3) for i in range(9)]
-        first = next(i for i, d in enumerate(decisions) if d["action"] == "move")
-        self.assertEqual(decisions[first]["vertical"], "down")
-        self.assertEqual(decisions[first - 1]["reason"], "confirming_tilt")
+        decisions = [tracker.update([animal(.53, .46)], i / 3) for i in range(9)]
+        self.assertEqual({(d["reason"], d["action"]) for d in decisions[3:]}, {("centred", "none")})
 
     def test_jitter_and_one_wrong_box_are_no_speed(self):
         tracker = self.tracker()
         for i in range(30):
             d = tracker.update([animal(.6 + (.015, -.015, 0, .01, -.01)[i % 5])], i / 3)
-            self.assertEqual((d["speed"], d["action"]), (0, "none"))
-        self.assertEqual(tracker.update([animal(.45)], 10)["speed"], 0)
+            self.assertEqual(d["speed"] or [0, 0], [0, 0])
+        self.assertEqual(tracker.update([animal(.45)], 10)["speed"], [0, 0])
 
     def test_our_own_pan_is_no_speed(self):
         tracker = self.tracker()
@@ -205,22 +194,15 @@ class TrackingTests(unittest.TestCase):
             shift = (-.04, 0) if 6 <= i < 9 else (0, 0)
             x += shift[0]
             speeds.append(tracker.update([animal(x)], i / 3, camera={"shift": shift, "moving": bool(shift[0])})["speed"])
-        self.assertEqual(set(speeds), {0})
+        self.assertEqual({tuple(v) for v in speeds}, {(0, 0)})
 
     def test_unknown_view_motion_forgets_the_speed(self):
         tracker = self.tracker()
         for i in range(6):
             tracker.update([animal(.5 - .013 * i)], i / 3, camera={"shift": (0, 0), "moving": False})
-        self.assertLess(tracker.target["speed"], 0)
-        self.assertEqual(tracker.update([animal(.42)], 2, camera={"shift": None, "moving": None})["speed"], 0)
-
-    def test_reversal_passes_through_stop(self):
-        tracker = self.tracker(association_distance=.5)
-        self.acquire(tracker, animal(.7))
-        result = tracker.update([animal(.3)], 1.5)
-        self.assertEqual((result["action"], result["reason"]), ("stop", "direction_reversal"))
-        result = tracker.update([animal(.3)], 1.83)
-        self.assertEqual((result["action"], result["horizontal"]), ("move", "left"))
+        self.assertLess(tracker.target["speed"][0], 0)
+        tracker.update([animal(.42)], 2, camera={"shift": None, "moving": None})
+        self.assertEqual(len(tracker.target["track"]), 1)
 
     def test_proposal_rate_bound_over_long_jittered_sequence(self):
         tracker = self.tracker()
@@ -234,13 +216,7 @@ class TrackingTests(unittest.TestCase):
             if result["action"] == "move":
                 times.append(now)
         self.assertGreater(len(times), 10)
-        self.assertTrue(all(b - a >= .75 for a, b in zip(times, times[1:])))
-
-    def test_single_axis_centering_stops_old_diagonal_before_rate_limit(self):
-        tracker = self.tracker(association_distance=.5)
-        self.acquire(tracker, animal(.8, .8))
-        result = tracker.update([animal(.8, .57)], 1)
-        self.assertEqual((result["action"], result["reason"]), ("stop", "axis_entered_dead_zone"))
+        self.assertTrue(all(b - a >= TrackingPolicy().proposal_interval for a, b in zip(times, times[1:])))
 
     def test_frame_gap_and_stale_inference_pause(self):
         tracker = self.tracker()
@@ -268,7 +244,7 @@ class TrackingTests(unittest.TestCase):
             self.assertEqual((result["state"], result["action"]), ("EMPTY", "none"))
 
     def test_invalid_policy_rejected(self):
-        for values in ({"confirm_frames": 1}, {"smoothing": math.nan}, {"exit_dead_zone": .2}, {"proposal_interval": 0},
+        for values in ({"confirm_frames": 1}, {"smoothing": math.nan}, {"centre_tolerance": .5}, {"proposal_interval": 0},
                        {"acquire_confidence": .5}, {"continue_confidence": .35}, {"duplicate_distance": .05}):
             with self.assertRaises(ValueError):
                 TrackingPolicy(**values)

@@ -143,7 +143,7 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_paired_step_is_in_the_ledger_before_it_is_sent_and_a_person_stops_it(self):
         self.config.device_model = "T8170"
-        fast = {"action": "move", "horizontal": "left", "vertical": "center", "speed": -.06, "aim": -.3}
+        fast = {"action": "move", "horizontal": "left", "vertical": "center", "speed": [-.06, 0], "aim": [-.3, 0]}
         still = {"shift": (0, 0), "moving": False}
         for person in (False, True):
             self.ws.directions.clear()
@@ -310,11 +310,19 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_box_that_never_moves_never_turns_the_camera(self):
         # 2026-11-30 23:20-23:35, E42 under infrared: fixed boxes scored "animal" 0.4-0.7 at the same
         # spots took four steps away from home, and the failed step checks then locked following.
+        self.config.night_hold_seconds = 7
         with patch("wildlife_tracker.__main__.AnimalTracker", AnimalTracker):  # the default policy
-            result, _ = await self.session(world_view_x=.72)
+            result, _ = await self.session(world_view_x=.72, night=True)
         self.assertEqual(self.ws.directions, [])
         self.assertEqual(result["follow"]["steps_sent"], 0)
         self.assertFalse(self.ledger.exists())
+        self.assert_stream_clean()
+
+    async def test_a_deer_standing_still_in_daylight_is_followed(self):
+        # 2027-01-01 10:27: two minutes right of the middle, at most 0.80, and never a step.
+        with patch("wildlife_tracker.__main__.AnimalTracker", AnimalTracker):
+            result, _ = await self.session(world_view_x=.72)
+        self.assertEqual(self.ws.directions[:1], [2])
         self.assert_stream_clean()
 
     async def test_a_walking_deer_is_followed_once_it_has_travelled(self):
@@ -354,8 +362,8 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
             if self.ws.directions == [2] and state == "known" and not moved:
                 self.scene.target = START + STEP + 160
                 moved.append(True)
-        # At 0.72 one step (≈0.119) centers the deer, so exactly one step precedes the native motion.
-        result, _ = await self.session(visible_for=6, on_frame=native, world_view_x=.72)
+        # At 0.68 one step (≈0.119) leaves the deer 0.06 off the middle, so exactly one step precedes the native motion.
+        result, _ = await self.session(visible_for=6, on_frame=native, world_view_x=.68)
         self.assertTrue(moved)
         self.assertNotIn(1, self.ws.directions)  # no reverse step from an unknown position
         self.assertEqual(result["follow"]["uncertain"], "unexplained_view_motion_away_from_start")
@@ -405,7 +413,7 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(controller.planner.policy.expected_step, .1)
         self.config.device_model, self.config.pan_step = "T8170", 0
         with patch("wildlife_tracker.follow.log"):
-            self.assertEqual(FollowController(self.client, self.config).planner.policy.expected_step, .118)
+            self.assertEqual(FollowController(self.client, self.config).planner.policy.expected_step, .145)
         for value in ("-0.1", "0.5", "nan"):
             with patch.dict(os.environ, {"WILDLIFE_DEVICE_SERIAL": "selected123", "WILDLIFE_PAN_STEP": value}, clear=True):
                 with self.assertRaises(ValueError):

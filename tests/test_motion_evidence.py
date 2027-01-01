@@ -109,7 +109,8 @@ class MotionTrackingTests(unittest.TestCase):
         tracker = AnimalTracker()
         for i in range(4):
             tracker.update([blob(.80 + .015 * i, .5)], i / 3)
-        decision = tracker.update([blob(.86, .5), {"label": "animal", "score": .7, "area": .02, "center": [.86, .5]}], 4 / 3)
+        for t in (4 / 3, 5 / 3):  # blobs give no speed: it is aimed at where it is after 1.5 s
+            decision = tracker.update([blob(.86, .5), {"label": "animal", "score": .7, "area": .02, "center": [.86, .5]}], t)
         self.assertEqual((decision["action"], decision["horizontal"]), ("move", "right"))
 
     def test_intermittent_travelling_noise_never_turns_the_camera(self):

@@ -21,9 +21,10 @@ class TrackingPolicy:
     ambiguity_margin: float = .04
     maximum_area_ratio: float = 3
     smoothing: float = .5
-    enter_dead_zone: float = .15
-    exit_dead_zone: float = .08
-    proposal_interval: float = .75
+    # The goal is the animal in the middle of the picture. This is only the smallest offset worth reporting;
+    # whether a step of this camera would bring the animal closer to the middle is the planner's question.
+    centre_tolerance: float = .06
+    proposal_interval: float = .3  # every frame: the planner verifies a step before the next one anyway
     loss_seconds: float = 2
     # After the view moves, frames this long are not held against a track's persistence:
     # blurred, and MotionBlobs is still relearning the background (settle_frames at 3 fps ≈ 1 s).
@@ -53,6 +54,10 @@ class TrackingPolicy:
     # ...unless the model is this sure. 2026-12-10 15:57 a deer grazing still at the frame edge (0.97)
     # waited 21 s for travel; the fixed IR objects behind require_travel peaked at 0.72.
     still_move_confidence: float = .85
+    # In daylight less will do: the fixed objects above were all seen under infrared. 2027-01-01 10:27 a
+    # deer stood 0.29 right of the middle for two minutes (at most 0.80) and the camera never turned; the
+    # best daytime score of a box that stayed in one place without being an animal was 0.57.
+    still_move_confidence_daylight: float = .7
     # Aim where a walking animal will be when the step shows, not where it is. A step becomes visible
     # 2.0 s (p50) after the command, and one more frame or two passes before the next can be sent.
     # 2026-12-29 03:46 a deer walked out at 0.04 widths/s and the first pan went out 3 s late.
@@ -62,11 +67,9 @@ class TrackingPolicy:
     minimum_speed: float = .02       # widths/s; below this the box is only jittering
     speed_agreement: float = .8      # share of position pairs that must move the same way
     maximum_lead: float = .2         # furthest a prediction may be from the seen position
-    # Walking sideways, a tilt step would block the pan for ~3 s: tilt only this far off centre.
-    urgent_tilt: float = .3
-    # A smaller tilt waits this long first: a deer setting off dips in the picture before its sideways
-    # speed is known, and on 2026-12-29 03:46 that tilt cost the pan 3 s.
-    tilt_wait_seconds: float = 1.5
+    # Before its speed is known the animal is not aimed at, for at most this long. 2026-12-31 both S340
+    # sessions began with a step the wrong way, sent one frame before the speed showed a deer walking in.
+    speed_wait_seconds: float = 1.5
 
     def __post_init__(self):
         flags = ("motion_only_moves", "require_travel")
@@ -78,13 +81,13 @@ class TrackingPolicy:
         if (not isinstance(self.confirm_frames, int) or not isinstance(self.resume_frames, int)
                 or not isinstance(self.motion_confirm_frames, int) or self.motion_confirm_frames < self.confirm_frames
                 or not isinstance(self.velocity_frames, int) or self.velocity_frames < 3
-                or self.speed_agreement > 1 or self.maximum_lead >= .5 or not self.enter_dead_zone < self.urgent_tilt < .5
+                or self.speed_agreement > 1 or self.maximum_lead >= .5
                 or self.minimum_travel >= .5 or self.motion_area_ratio < self.maximum_area_ratio
                 or self.motion_persistence > 1
                 or self.confirm_frames < 2 or self.resume_frames < 2
-                or not 0 < self.exit_dead_zone < self.enter_dead_zone < .5
+                or self.centre_tolerance >= .5
                 or not self.continue_confidence <= self.acquire_confidence <= self.move_confidence
-                <= self.still_move_confidence <= 1
+                <= self.still_move_confidence_daylight <= self.still_move_confidence <= 1
                 or self.duplicate_distance >= self.ambiguity_margin
                 or self.smoothing > 1 or self.maximum_area_ratio < 1
                 or self.maximum_camera_shift >= 1
@@ -156,7 +159,6 @@ class AnimalTracker:
         self.last_update = None
         self.last_move = -math.inf
         self.last_direction = (0, 0)
-        self.axes = (0, 0)
         self.hits = 0
         self.confirmed = False
         self.held = False
@@ -174,15 +176,16 @@ class AnimalTracker:
                 "label": label,
                 # Smoothed position in the current view (0–1), logged for where-animals-go statistics.
                 "center": [round(v, 3) for v in target["center"]] if target else None,
-                "speed": round(target["speed"], 3) if target else None,  # sideways, widths/s
-                "aim": round(target["aim"], 3) if target else None,  # predicted place, from the centre
+                # Both [sideways, down]: picture widths/heights per second, and the predicted offset from the middle.
+                "speed": [round(v, 3) for v in target["speed"]] if target else None,
+                "aim": [round(v, 3) for v in target["aim"]] if target else None,
                 "horizontal": {-1: "left", 0: "center", 1: "right"}[direction[0]],
                 "vertical": {-1: "up", 0: "center", 1: "down"}[direction[1]],
                 "control_enabled": False, "return_home": "blocked_unverified"}
 
     def _stop(self, state, reason):
         action = "stop" if self.last_direction != (0, 0) else "none"
-        self.last_direction = self.axes = (0, 0)
+        self.last_direction = (0, 0)
         return self._output(state, reason, action)
 
     def _hold(self, reason):
@@ -190,12 +193,12 @@ class AnimalTracker:
         self.held = True
         return self._stop("HOLD", reason)
 
-    def _speed(self):
-        """Sideways speed in the scene (widths/s), 0 when unknown, jitter or a single jump of the box.
+    def _speed(self, axis):
+        """Speed in the scene along one axis (picture sizes/s), 0 when jitter or a single jump of the box.
 
         Median of the slopes between all pairs of positions: one box on the wrong animal cannot set it.
         """
-        p, track = self.policy, self.target["track"]
+        p, track = self.policy, [(t, place[axis]) for t, place in self.target["track"]]
         if len(track) < p.velocity_frames:
             return 0.0
         slopes = sorted((x2 - x1) / (t2 - t1) for i, (t1, x1) in enumerate(track) for t2, x2 in track[i + 1:])
@@ -203,13 +206,21 @@ class AnimalTracker:
         agree = sum(v * speed > 0 for v in slopes) / len(slopes)
         return speed if abs(speed) >= p.minimum_speed and agree >= p.speed_agreement else 0.0
 
-    def _axis(self, error, previous):
-        p = self.policy
-        if previous == 1 and error > p.exit_dead_zone:
-            return 1
-        if previous == -1 and error < -p.exit_dead_zone:
-            return -1
-        return 1 if error > p.enter_dead_zone else -1 if error < -p.enter_dead_zone else 0
+    def _aim(self, now):
+        """Predict the offset from the middle when a step sent now shows; returns its direction."""
+        p, target = self.policy, self.target
+        speed, aim, direction = [], [], []
+        for axis in (0, 1):
+            v = self._speed(axis)
+            # A walking animal is ahead of its smoothed position: take the line through the recent boxes.
+            places = sorted(place[axis] + v * (now - t) for t, place in target["track"]) if v else ()
+            place = (places[(len(places) - 1) // 2] + places[len(places) // 2]) / 2 if v else target["center"][axis]
+            offset = place + max(-p.maximum_lead, min(p.maximum_lead, v * p.lead_seconds)) - .5
+            speed.append(v)
+            aim.append(offset)
+            direction.append((offset > p.centre_tolerance) - (offset < -p.centre_tolerance))
+        target["speed"], target["aim"] = tuple(speed), tuple(aim)
+        return tuple(direction)
 
     def update(self, detections, now, observed_at=None, camera=None):
         if (not math.isfinite(now) or (self.last_update is not None and now < self.last_update)):
@@ -241,7 +252,7 @@ class AnimalTracker:
             # Content moved with the view; keep the stored track in image coordinates.
             for key in ("center", "raw_center", "origin"):
                 self.target[key] = tuple(v + d for v, d in zip(self.target[key], shift))
-            self.target["track"] = [(t, x + shift[0]) for t, x in self.target["track"]]
+            self.target["track"] = [(t, (x + shift[0], y + shift[1])) for t, (x, y) in self.target["track"]]
         elif self.target and camera is not None:
             self.target["track"] = []  # the view may have moved: earlier positions no longer compare
         if now - observed_at > self.policy.maximum_result_age:
@@ -261,7 +272,8 @@ class AnimalTracker:
             self.target = {**chosen, "id": self.sequence, "last_seen": observed_at,
                            "raw_center": chosen["center"], "origin": chosen["center"],
                            "model_best": chosen["model_score"], "matched": 1, "updates": 1,
-                           "tally": dict(chosen["votes"]), "track": [(observed_at, chosen["center"][0])], "speed": 0.0, "aim": 0.0, "tilt_since": None,
+                           "tally": dict(chosen["votes"]), "track": [(observed_at, tuple(chosen["center"]))],
+                           "speed": (0.0, 0.0), "aim": (0.0, 0.0), "blind_since": observed_at,
                            "areas": {"motion" if chosen["label"] == MOTION_LABEL else "model": chosen["area"]}}
             self.hits, self.confirmed, self.held = 1, False, False
             return self._output("ACQUIRING", "confirming_target")
@@ -295,9 +307,13 @@ class AnimalTracker:
                            model_best=max(self.target["model_best"], chosen["model_score"]),
                            matched=self.target["matched"] + 1)
         self.target["areas"]["motion" if chosen["label"] == MOTION_LABEL else "model"] = chosen["area"]
-        self.target["track"] = [(t, x) for t, x in self.target["track"] if observed_at - t <= p.velocity_window]
+        self.target["track"] = [(t, place) for t, place in self.target["track"] if observed_at - t <= p.velocity_window]
         if chosen["label"] != MOTION_LABEL:  # a blob covers a changing part of the body
-            self.target["track"].append((observed_at, chosen["center"][0]))
+            self.target["track"].append((observed_at, tuple(chosen["center"])))
+        if len(self.target["track"]) >= p.velocity_frames:
+            self.target["blind_since"] = None
+        elif self.target["blind_since"] is None:
+            self.target["blind_since"] = observed_at
         self.hits += 1
         needed = self.policy.resume_frames if self.confirmed else self.policy.confirm_frames
         if self.hits < needed:
@@ -312,30 +328,16 @@ class AnimalTracker:
         if self.target["model_best"] < p.move_confidence and not moving_animal:
             # Neither a confident model detection nor a persistent, travelling moving region yet.
             return self._output("TRACKING", "awaiting_confident_detection")
-        if p.require_travel and travelled < p.minimum_travel and self.target["model_best"] < p.still_move_confidence:
+        daylight = (camera or {}).get("grayscale") is False  # unknown counts as infrared
+        sure = p.still_move_confidence_daylight if daylight else p.still_move_confidence
+        if p.require_travel and travelled < p.minimum_travel and self.target["model_best"] < sure:
             # A confident box that has never moved (in scene coordinates) is not worth a step yet.
             return self._output("TRACKING", "awaiting_travel")
-        speed = self.target["speed"] = self._speed()
-        lead = max(-p.maximum_lead, min(p.maximum_lead, speed * p.lead_seconds))
-        self.target["aim"] = center[0] + lead - .5
-        self.axes = (self._axis(self.target["aim"], self.axes[0]), self._axis(center[1] - .5, self.axes[1]))
-        direction = self.axes
-        if direction[1] == 0:
-            self.target["tilt_since"] = None
-        elif self.target["tilt_since"] is None:
-            self.target["tilt_since"] = now
-        if speed and direction[0] == 0 and abs(center[1] - .5) < p.urgent_tilt:
-            # Keep the camera free for the pan this animal is about to need.
-            return self._stop("TRACKING", "walking_sideways" if direction[1] else "inside_dead_zone")
-        if (direction[0] == 0 and direction[1] and abs(center[1] - .5) < p.urgent_tilt
-                and now - self.target["tilt_since"] < p.tilt_wait_seconds):
-            return self._stop("TRACKING", "confirming_tilt")
+        if self.target["blind_since"] is not None and observed_at - self.target["blind_since"] < p.speed_wait_seconds:
+            return self._stop("TRACKING", "measuring_speed")
+        direction = self._aim(now)
         if direction == (0, 0):
-            return self._stop("TRACKING", "inside_dead_zone")
-        if any(old * new < 0 for old, new in zip(self.last_direction, direction)):
-            return self._stop("TRACKING", "direction_reversal")
-        if any(old != 0 and new == 0 for old, new in zip(self.last_direction, direction)):
-            return self._stop("TRACKING", "axis_entered_dead_zone")
+            return self._stop("TRACKING", "centred")
         if now - self.last_move < self.policy.proposal_interval:
             return self._output("TRACKING", "rate_limited")
         self.last_move, self.last_direction = now, direction

@@ -189,7 +189,7 @@ class PlannerGapTests(unittest.TestCase):
 
 class EgoMotionTrackingTests(unittest.TestCase):
     def acquire(self, tracker, x=.8):
-        for t in (0, .33, .66):
+        for t in (-.33, 0, .33, .66):  # four frames: its speed is measured before the first step
             decision = tracker.update([animal(x)], t, camera=STILL)
         self.assertEqual(decision["action"], "move")
         return decision["target_id"]
@@ -256,7 +256,7 @@ class EgoMotionTrackingTests(unittest.TestCase):
 
     def test_megadetector_animal_boxes_are_followed(self):
         tracker = AnimalTracker(TrackingPolicy(smoothing=1, require_travel=False))
-        for t in (0, .33, .66):
+        for t in (0, .33, .66, 1):
             result = tracker.update([animal(.8, label="animal", score=.7), animal(.2, label="vehicle", score=.9)], t, camera=STILL)
         self.assertEqual((result["state"], result["label"], result["action"]), ("TRACKING", "animal", "move"))
         self.assertGreater(result["center"][0], .5)
@@ -385,7 +385,7 @@ class ClosedLoopStepTests(unittest.TestCase):
 
 class PairedStepTests(unittest.TestCase):
     """Two pan commands in a row. S340, 2026-12-29: 0.5 s apart moved 0.235 in one go, 0 s apart only 0.118."""
-    FAST = {"action": "move", "horizontal": "left", "vertical": "center", "speed": -.06, "aim": -.3}
+    FAST = {"action": "move", "horizontal": "left", "vertical": "center", "speed": [-.06, 0], "aim": [-.3, 0]}
 
     def start(self, decision=None, **policy):
         planner = StepPlanner(StepPolicy(burst_spacing=.5, **policy))
@@ -434,9 +434,9 @@ class PairedStepTests(unittest.TestCase):
             self.assertIsNone(planner.plan({"action": "none"}, at + .33, STILL)["command"])
             self.assertEqual(planner.ledger["pan"], -1)
 
-    def test_slow_near_returning_or_unmeasured_cameras_step_once(self):
-        slow, near = dict(self.FAST, speed=-.02), dict(self.FAST, aim=-.17)
-        back = dict(self.FAST, speed=.06)  # off to the left but walking back
+    def test_still_near_returning_or_unmeasured_cameras_step_once(self):
+        slow, near = dict(self.FAST, speed=[0, 0]), dict(self.FAST, aim=[-.12, 0], speed=[-.02, 0])
+        back = dict(self.FAST, speed=[.03, 0])  # off to the left but walking back
         for decision, policy in ((slow, {}), (near, {}), (back, {}), (self.FAST, {"max_net_steps": 1}),
                                  (self.FAST, {"max_steps": 1})):
             planner, first = self.start(decision, **policy)
@@ -454,6 +454,75 @@ class PairedStepTests(unittest.TestCase):
 
     def test_invalid_burst_policy_rejected(self):
         for options in ({"burst_spacing": -1}, {"burst_spacing": 1.3}, {"burst_spacing": .5, "burst_window": 9}):
+            with self.assertRaises(ValueError):
+                StepPolicy(**options)
+
+
+class CentreTests(unittest.TestCase):
+    """The goal: the animal in the middle of the picture, whatever step gets it closest."""
+    POLICY = dict(expected_step=.145, tilt_enabled=True, tilt_expected_step=.1, max_up_steps=2, burst_spacing=.5)
+
+    def label(self, aim, speed=(0, 0), planner=None, **policy):
+        planner = planner or StepPlanner(StepPolicy(**{**self.POLICY, **policy}))
+        result = planner.plan({"action": "move", "aim": list(aim), "speed": list(speed)}, 0, STILL)
+        return (result["command"] or {}).get("label"), result["reason"]
+
+    def test_a_still_animal_is_stepped_to_only_when_that_brings_it_closer(self):
+        # 2026-12-31 a deer stood 0.11 off the middle for half a minute (S340 09:47, E42 10:10).
+        self.assertEqual(self.label((-.11, 0)), ("left", "step"))
+        self.assertEqual(self.label((.08, .05)), (None, "nearest_to_centre"))  # a step would only swap sides
+        self.assertEqual(self.label((-.11 + .145, 0))[0], None)  # and after the step it rests
+
+    def test_the_axis_that_is_further_off_goes_first(self):
+        # 2026-12-31 09:47: 0.17 right and 0.32 low; it panned, and the deer left at the bottom.
+        self.assertEqual(self.label((.17, .32))[0], "down")
+        self.assertEqual(self.label((.3, .1))[0], "right")
+        self.assertEqual(self.label((.02, -.12))[0], "up")
+
+    def test_no_step_towards_an_animal_walking_in(self):
+        self.assertEqual(self.label((.12, 0), (-.08, 0))[0], None)
+
+    def test_two_steps_only_after_an_animal_walking_away(self):
+        for speed, count in (((.06, 0), 2), ((0, 0), 1), ((-.03, 0), 1)):
+            planner = StepPlanner(StepPolicy(**self.POLICY))
+            self.assertEqual(self.label((.33, 0), speed, planner)[0], "right")
+            self.assertEqual(planner.pending["second"], count == 2)
+
+    def test_the_second_step_is_dropped_when_the_animal_turns(self):
+        planner = StepPlanner(StepPolicy(**self.POLICY))
+        self.label((.33, 0), (.06, 0), planner)
+        turned = {"action": "move", "aim": [.1, 0], "speed": [-.05, 0]}
+        self.assertIsNone(planner.plan(turned, .67, STILL)["command"])
+        self.assertIsNone(planner.plan({"action": "none"}, 1, STILL)["command"])
+
+    def test_a_used_up_axis_leaves_the_other_one(self):
+        self.assertEqual(self.label((.2, -.3), max_up_steps=0)[0], "right")
+        self.assertEqual(self.label((0, -.3), max_up_steps=0), (None, "upper_limit"))
+        self.assertEqual(self.label((0, .3), tilt_enabled=False), (None, "tilt_disabled"))
+
+    def test_the_lower_limit_is_not_a_fault_and_ends_with_a_step_up(self):
+        planner = StepPlanner(StepPolicy(**self.POLICY))
+        low, high = ({"action": "move", "aim": [0, y], "speed": [0, 0]} for y in (.3, -.3))
+        planner.plan(low, 0, STILL)
+        for t in (1, 2, 3, 3.6):
+            result = planner.plan(low, t, STILL)
+        self.assertEqual((planner.locked, planner.ledger["tilt"], result["reason"]), (None, 0, "lower_limit"))
+        planner.plan(high, 4, STILL)
+        planner.plan({"action": "none"}, 6, {"shift": (0, .1), "moving": True})
+        for t in (6.3, 6.6):
+            planner.plan({"action": "none"}, t, STILL)
+        self.assertEqual((planner.pending, planner.down_limit), (None, False))
+
+    def test_a_missing_step_down_on_the_way_home_is_a_fault(self):
+        planner = StepPlanner(StepPolicy(**self.POLICY))
+        planner.ledger["tilt"] = -1
+        home = {"action": "move", "horizontal": "center", "vertical": "down"}
+        for t in (0, 1, 2, 3, 3.6):
+            planner.plan(home, t, STILL, returning=True)
+        self.assertEqual(planner.locked, "step_motion_not_observed")
+
+    def test_invalid_centre_policy_rejected(self):
+        for options in ({"centre_aim": .5}, {"edge_offset": .5}, {"speed_trust": 2}, {"next_step_seconds": -1}):
             with self.assertRaises(ValueError):
                 StepPolicy(**options)
 

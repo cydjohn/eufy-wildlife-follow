@@ -44,8 +44,13 @@ class StepPolicy:
     # long after the first: on the S340 (2026-12-29, once each) 0 s lost it, 0.5, 1.0 and 1.5 s did not.
     burst_spacing: float = 0
     burst_window: float = 1.2      # ...and not later than this: the first step shows from 1.4 s on
-    burst_speed: float = .045      # widths/s sideways; single steps manage about 0.04
-    burst_aim: float = 1.75        # expected steps between the centre and the predicted position
+    # A step is worth it from this many expected steps off centre. Above 0.5 every step brings the animal
+    # closer to the middle; the rest keeps a still animal from being stepped back and forth.
+    centre_aim: float = .65
+    next_step_seconds: float = 3.0  # from one step to the next: command, motion, verification (p50 3.1 s)
+    speed_trust: float = .5         # share of the speed still expected for the step after this one
+    edge_offset: float = .3         # from this far off the middle...
+    edge_weight: float = 4          # ...the distance counts this much extra
 
     def __post_init__(self):
         if (isinstance(self.tilt_expected_step, bool) or not isinstance(self.tilt_expected_step, (int, float))
@@ -53,7 +58,9 @@ class StepPolicy:
             raise ValueError("tilt_expected_step must be 0 (unknown) or a measured fraction below 0.5")
         if isinstance(self.max_up_steps, bool) or not isinstance(self.max_up_steps, int) or not 0 <= self.max_up_steps <= 8:
             raise ValueError("max_up_steps must be 0–8")
-        for value in (self.burst_spacing, self.burst_window, self.burst_speed, self.burst_aim):
+        if not .5 < self.centre_aim < 1 or not 0 < self.edge_offset < .5 or not 0 <= self.speed_trust <= 1:
+            raise ValueError("centre_aim must be between 0.5 and 1, edge_offset below 0.5 and speed_trust 0-1")
+        for value in (self.burst_spacing, self.burst_window, self.next_step_seconds, self.edge_weight):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise ValueError("Burst settings must be finite and not negative")
         if self.burst_spacing and not self.burst_spacing < self.burst_window < self.motion_timeout:
@@ -84,6 +91,7 @@ class StepPlanner:
         self.pending = None   # closed loop: the step whose motion has not yet been verified
         self.locked = None    # reason following stopped for this session
         self.up_limit = False # an UP step was accepted but the view provably did not move
+        self.down_limit = False # ...or a DOWN step; how far down each camera goes was never measured
         self.measured = None  # the last finished step's measured shift, for the caller to log once
         self.burst_lost = False  # a second step in a row did not move the camera: single steps from then on
 
@@ -114,12 +122,15 @@ class StepPlanner:
                 pending["unmeasured"] = (moving is None or pending["unresolved"] > 0
                                          or (pending["unmeasured"] and gap != "resolved"))
             if pending["onset"] is None and now - pending["sent"] > p.motion_timeout:
-                if (pending["axis"] == "tilt" and pending["delta"] < 0 and not pending["unmeasured"]
-                        and pending["still"] >= p.settle_frames):
-                    # Mechanical upper limit (the slope opposite): the step did nothing. Not a fault.
+                if (pending["axis"] == "tilt" and not pending["unmeasured"] and pending["still"] >= p.settle_frames
+                        and (pending["delta"] < 0 or not pending["returning"])):  # the way back down is known to exist
+                    # Mechanical limit (up: the slope opposite): the step did nothing. Not a fault.
                     self.ledger["tilt"] -= pending["delta"]
                     self.pending = None
-                    self.up_limit = True
+                    if pending["delta"] < 0:
+                        self.up_limit = True
+                    else:
+                        self.down_limit = True
                     return None
                 self.measured = seen
                 self.locked = "step_motion_not_observed"
@@ -135,8 +146,8 @@ class StepPlanner:
                 along = pending["shift"][axis_index] * -pending["delta"]  # content moves opposite to the view
                 across = abs(pending["shift"][1 - axis_index])
                 expected = p.expected_step if pending["axis"] == "pan" else p.tilt_expected_step
-                # The last step before the upper limit may stop part-way; accept down to 0.2× for UP.
-                floor = .2 if pending["axis"] == "tilt" and pending["delta"] < 0 else 1 - p.step_tolerance
+                # The last step before a mechanical limit may stop part-way; accept down to 0.2× for tilts.
+                floor = .2 if pending["axis"] == "tilt" else 1 - p.step_tolerance
                 count = pending["count"]
                 if count == 2 and along < 1.5 * expected:
                     if now - pending["sent"] <= p.motion_timeout:
@@ -151,6 +162,11 @@ class StepPlanner:
                 if not low <= along <= high or across > p.maximum_cross_axis * count:
                     self.locked = "step_shift_mismatch"
                     return self.locked
+                if pending["axis"] == "tilt" and not pending["returning"]:  # off the limit it may have been at
+                    if pending["delta"] > 0:
+                        self.up_limit = False
+                    else:
+                        self.down_limit = False
                 return None
             # Two steps: the second one starts up to motion_timeout after its own command.
             late = pending["sent"] + p.motion_timeout if pending["count"] == 2 else pending["onset"]
@@ -160,13 +176,64 @@ class StepPlanner:
                 return self.locked
         return "awaiting_step_motion" if pending["onset"] is None else "awaiting_step_settle"
 
-    def _wants_two(self, decision, delta):
-        """Whether one pan step would leave this animal behind, and there is room for two."""
+    def _room_for_two(self, delta):
         p = self.policy
-        speed, aim = decision.get("speed") or 0, decision.get("aim") or 0
-        return bool(p.burst_spacing and p.closed_loop and not self.burst_lost
-                    and speed * delta >= p.burst_speed and aim * delta >= p.burst_aim * p.expected_step
-                    and self.steps + 2 <= p.max_steps and abs(self.ledger["pan"] + 2 * delta) <= p.max_net_steps)
+        return bool(p.burst_spacing and p.closed_loop and not self.burst_lost and self.steps + 2 <= p.max_steps
+                    and abs(self.ledger["pan"] + 2 * delta) <= p.max_net_steps)
+
+    def _refused(self, label):
+        """Why this camera cannot take a forward step this way, or None."""
+        axis, delta = AXIS[label]
+        if axis == "tilt" and not self.policy.tilt_enabled:
+            return "tilt_disabled"
+        if label == "up" and (self.up_limit or -self.ledger["tilt"] >= self.policy.max_up_steps):
+            return "upper_limit"
+        if label == "down" and self.down_limit:
+            return "lower_limit"
+        if abs(self.ledger[axis] + delta) > self.policy.max_net_steps:
+            return "excursion_budget"
+        return None
+
+    def _towards_centre(self, decision):
+        """(label, count, reason): the step that keeps the animal closest to the middle of the picture.
+
+        Looks at two moments: when a step sent now shows, and when the one after it would, about 3 s later.
+        Without the second one, a step towards an animal walking in looks good and then has to be undone.
+        """
+        p = self.policy
+        aim, speed = decision["aim"], decision.get("speed") or (0, 0)
+        sizes = (p.expected_step, p.tilt_expected_step)
+        # Where it is without any step, then and later; it may stop, so the later moment trusts the speed less.
+        later = [offset + v * p.next_step_seconds * p.speed_trust for offset, v in zip(aim, speed)]
+        options, refusals = [((0, 0), None, 0, 0.0)], set()
+        for label, (axis, delta) in AXIS.items():
+            index = 0 if axis == "pan" else 1
+            refused = self._refused(label)
+            if refused:
+                if aim[index] * delta >= p.centre_aim * sizes[index]:
+                    refusals.add(refused)
+                continue
+            for count in (1, 2):
+                # Two at once only after an animal that walks away: a still one can wait for a second step.
+                if count == 2 and not (index == 0 and self._room_for_two(delta) and speed[0] * delta > 0):
+                    continue
+                shift = [0, 0]
+                shift[index] = count * delta * sizes[index]
+                # The price of a step, so that a still animal is stepped to only from centre_aim steps away.
+                options.append((tuple(shift), label, count, 2 * (2 * p.centre_aim - 1) * count * sizes[index] ** 2))
+
+        def missed(place, *shifts):
+            left = [v - sum(shift[i] for shift in shifts) for i, v in enumerate(place)]
+            # Leaving the picture ends the following, so the last stretch to the edge counts extra.
+            return sum(v * v + p.edge_weight * max(0, abs(v) - p.edge_offset) ** 2 for v in left)
+
+        cost, _, label, count = min(
+            (missed(aim, first) + price + min(missed(later, first, second) + extra for second, _, _, extra in options),
+             order, label, count)
+            for order, (first, label, count, price) in enumerate(options))
+        if label:
+            return label, count, "step"
+        return None, 0, min(refusals) if refusals else "nearest_to_centre"
 
     def cancel_second(self):
         """Following stopped between the two commands of a pair."""
@@ -183,7 +250,9 @@ class StepPlanner:
             blocked = self._observe(now, camera)
             if self.pending and self.pending["second"]:
                 waited = now - self.pending["sent"]
-                if returning or self.pending["onset"] is not None or waited > self.policy.burst_window:
+                aim = decision.get("aim")
+                if (returning or self.pending["onset"] is not None or waited > self.policy.burst_window
+                        or (aim and aim[0] * self.pending["delta"] < (1 + self.policy.centre_aim) * self.policy.expected_step)):
                     self.pending["second"] = False  # too late to be sure of it; one step is fine too
                 elif waited >= self.policy.burst_spacing:
                     label, delta = self.pending["label"], self.pending["delta"]
@@ -205,26 +274,31 @@ class StepPlanner:
             return self._output("step_interval")
         if self.steps >= self.policy.max_steps and not returning:
             return self._output("session_step_budget")
-        label = decision.get("horizontal")
-        if label not in ("left", "right"):
-            label = decision.get("vertical")
-            if label not in ("up", "down"):
-                return self._output("no_axis")
-            if not self.policy.tilt_enabled:
+        if decision.get("aim") and not returning:
+            label, count, reason = self._towards_centre(decision)
+            if not label:
+                return self._output(reason)
+        else:  # a direction without a measured position: pan first, one step
+            count = 1
+            label = decision.get("horizontal")
+            if label not in ("left", "right"):
+                label = decision.get("vertical")
+                if label not in ("up", "down"):
+                    return self._output("no_axis")
+            if returning and not self.policy.tilt_enabled and label in ("up", "down"):
                 return self._output("tilt_disabled")
+            refused = None if returning else self._refused(label)
+            if refused:
+                return self._output(refused)
         axis, delta = AXIS[label]
-        if label == "up" and (self.up_limit or -self.ledger["tilt"] >= self.policy.max_up_steps) and not returning:
-            return self._output("upper_limit")
         if returning and abs(self.ledger[axis] + delta) >= abs(self.ledger[axis]):
             return self._output("not_toward_start")
-        if abs(self.ledger[axis] + delta) > self.policy.max_net_steps:
-            return self._output("excursion_budget")
-        second = not returning and axis == "pan" and self._wants_two(decision, delta)
+        second = count == 2
         self.ledger[axis] += delta
         self.steps += 1
         self.last_step = now
         if self.policy.closed_loop:
-            self.pending = {"label": label, "second": second, "count": 1,
+            self.pending = {"label": label, "second": second, "count": 1, "returning": returning,
                             "sent": now, "axis": axis, "delta": delta, "onset": None, "still": 0,
                             "unmeasured": False, "shift": [0.0, 0.0], "frames": 0, "unknown": 0,
                             "resolved": 0, "unresolved": 0}

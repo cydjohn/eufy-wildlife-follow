@@ -89,7 +89,9 @@ class Drift(Ledger):
 
 # Measured pan content shift per step, normalized image width (ptz-probe, one camera each).
 # A model missing here follows only once WILDLIFE_PAN_STEP gives its own measurement.
-PAN_STEPS = {"T8170": .118, "SoloCam S340": .118}
+# S340: median of 91 verified steps in the 2026-10 to 2026-12 logs (p10-p90 0.127-0.158). The single
+# probe of 2026-10-02 had given 0.118, and aiming for the middle needs the real size.
+PAN_STEPS = {"T8170": .145, "SoloCam S340": .145}
 # How long a commanded step may take to show up in the video. The S340 moves ~2 s after the command
 # (p50 2.0 s over 62 steps). 2026-12-09 12:37 an E42 return step moved ~5 s after the command, after
 # the 3.5 s default had already locked following as "step_motion_not_observed" (2 of 5 E42 steps).
