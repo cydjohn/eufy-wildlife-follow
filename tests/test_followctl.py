@@ -136,10 +136,11 @@ class FollowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(FollowController(self.client, self.config).planner.policy.motion_timeout, 3.5)
 
     def test_only_the_measured_camera_steps_twice_in_a_row(self):
-        for model, spacing in (("T8170", .5), ("T8173", 0)):
+        for model, pair, chain in (("T8170", .5, .65), ("T8173", 0, 0)):
             self.config.device_model = model
             self.config.pan_step = .118
-            self.assertEqual(FollowController(self.client, self.config).planner.policy.burst_spacing, spacing)
+            policy = FollowController(self.client, self.config).planner.policy
+            self.assertEqual((policy.burst_spacing, policy.chain_spacing), (pair, chain))
 
     async def test_paired_step_is_in_the_ledger_before_it_is_sent_and_a_person_stops_it(self):
         self.config.device_model = "T8170"

@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import test_observer as fixtures
 from wildlife_tracker.core import trigger_context
-from wildlife_tracker.ptz import DIRECTIONS, StepPlanner, StepPolicy
+from wildlife_tracker.ptz import AXIS, DIRECTIONS, StepPlanner, StepPolicy
 from wildlife_tracker.tracking import AnimalTracker, TrackingPolicy
 from wildlife_tracker.supervised import pilot
 from wildlife_tracker.vision import FRAME_BYTES, HEIGHT, WIDTH
@@ -454,6 +454,83 @@ class PairedStepTests(unittest.TestCase):
 
     def test_invalid_burst_policy_rejected(self):
         for options in ({"burst_spacing": -1}, {"burst_spacing": 1.3}, {"burst_spacing": .5, "burst_window": 9}):
+            with self.assertRaises(ValueError):
+                StepPolicy(**options)
+
+
+class ChainTests(unittest.TestCase):
+    """Pan and tilt commands in turn. S340, 2027-01-01: four such chains, 0.7 s apart, were all carried out."""
+    POLICY = dict(expected_step=.145, tilt_enabled=True, tilt_expected_step=.111, max_up_steps=2,
+                  burst_spacing=.5, chain_spacing=.65)
+
+    def go(self, aim, seconds=2.4, came=None, **policy):
+        """An animal standing at `aim`; returns (planner, [(time, label)]) until the chain was verified.
+
+        came: how many of the commands the camera carries out, 0.5 s each, from 1.9 s after the first."""
+        planner, sent, view, now = StepPlanner(StepPolicy(**{**self.POLICY, **policy})), [], [0.0, 0.0], 0.0
+        while now < 9:
+            done = [0.0, 0.0]
+            for i, (_, label) in enumerate(sent[:came]):
+                axis, delta = AXIS[label]
+                index = 0 if axis == "pan" else 1
+                done[index] += delta * (.145, .111)[index] * min(1, max(0, (now - 1.9 - .7 * i) / .5))
+            shift = [v - d for v, d in zip(view, done)]
+            view, moving = done, max(map(abs, shift)) >= .02
+            decision = {"action": "none"} if moving or now > seconds else {
+                "action": "move", "aim": [a - v for a, v in zip(aim, view)], "speed": [0, 0]}
+            plan = planner.plan(decision, now, {"shift": tuple(shift), "moving": moving})
+            if plan["command"]:
+                sent.append((now, plan["command"]["label"]))
+            elif planner.pending is None:
+                break
+            now += 1 / 3
+        return planner, sent
+
+    def test_both_axes_go_out_before_the_first_one_shows(self):
+        planner, sent = self.go((.15, -.13))
+        self.assertEqual(sorted(label for _, label in sent), ["right", "up"])
+        self.assertAlmostEqual(sent[1][0] - sent[0][0], 2 / 3, places=2)
+        self.assertEqual((planner.pending, planner.locked, planner.ledger), (None, None, {"pan": 1, "tilt": -1}))
+        self.assertEqual(planner.measured["steps"], 2)
+
+    def test_at_most_two_commands_each_way_and_tilts_a_second_apart(self):
+        planner, sent = self.go((.6, .6))
+        labels = [label for _, label in sent]
+        self.assertLessEqual(max(labels.count("right"), labels.count("down")), 2)
+        down = [t for t, label in sent if label == "down"]
+        self.assertTrue(all(b - a >= 1 for a, b in zip(down, down[1:])))
+        self.assertEqual((planner.locked, planner.ledger), (None, {"pan": labels.count("right"), "tilt": labels.count("down")}))
+
+    def test_steps_on_their_way_are_counted(self):
+        # One step off: the step already sent is enough, although the picture still shows the animal off centre.
+        self.assertEqual(len(self.go((.15, 0))[1]), 1)
+        self.assertEqual(len(self.go((.24, 0))[1]), 1)  # the rest (0.095) is less than chain_aim
+        self.assertEqual(len(self.go((.33, 0))[1]), 2)
+
+    def test_a_missing_command_is_taken_off_the_ledger_and_ends_chains(self):
+        planner, sent = self.go((.15, -.13), came=1)
+        first = AXIS[sent[0][1]][0]
+        self.assertEqual(len(sent), 2)
+        self.assertIsNone(planner.locked)
+        self.assertEqual([axis for axis, count in planner.ledger.items() if count], [first])
+        self.assertTrue(planner.burst_lost)
+        self.assertFalse(planner.up_limit or planner.down_limit)  # a lost command says nothing about the limit
+
+    def test_no_chain_without_a_measured_camera_while_returning_or_once_cancelled(self):
+        self.assertEqual(len(self.go((.15, -.13), chain_spacing=0)[1]), 1)
+        home = {"action": "move", "horizontal": "left", "vertical": "center", "aim": [-.3, -.3], "speed": [0, 0]}
+        planner = StepPlanner(StepPolicy(**self.POLICY))
+        planner.ledger["pan"] = 2
+        self.assertIsNotNone(planner.plan(home, 0, STILL, returning=True)["command"])
+        self.assertIsNone(planner.plan(home, .7, STILL, returning=True)["command"])
+        planner = StepPlanner(StepPolicy(**self.POLICY))
+        planner.plan(home, 0, STILL)
+        planner.cancel_second()
+        self.assertIsNone(planner.plan(home, .7, STILL)["command"])
+
+    def test_invalid_chain_policy_rejected(self):
+        for options in ({"chain_spacing": -1}, {"chain_spacing": 1.2}, {"chain_spacing": .7, "chain_window": 9},
+                        {"chain_axis_steps": 3}):
             with self.assertRaises(ValueError):
                 StepPolicy(**options)
 

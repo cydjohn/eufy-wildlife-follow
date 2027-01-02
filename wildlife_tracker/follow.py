@@ -101,6 +101,8 @@ MOTION_TIMEOUTS = {"T8173": 7.0, "SoloCam E42": 7.0}
 # Seconds between two pan commands that the camera is known to carry out both (see StepPolicy.burst_spacing).
 # The E42 was never measured and moves up to 5 s after a command: single steps only.
 BURST_SPACINGS = {"T8170": .5, "SoloCam S340": .5}
+# ...and between commands of a mixed pan/tilt chain (see StepPolicy.chain_spacing); needs a measured tilt step.
+CHAIN_SPACINGS = {"T8170": .65, "SoloCam S340": .65}
 
 
 def pan_step(config):
@@ -129,6 +131,7 @@ class FollowController:
             expected_step=pan_step(config) or StepPolicy.expected_step,
             motion_timeout=MOTION_TIMEOUTS.get(config.device_model, StepPolicy.motion_timeout),
             burst_spacing=BURST_SPACINGS.get(config.device_model, 0),
+            chain_spacing=CHAIN_SPACINGS.get(config.device_model, 0),
             tilt_enabled=config.tilt_step > 0, tilt_expected_step=config.tilt_step, max_up_steps=config.tilt_up_steps,
             max_steps=config.max_steps, max_net_steps=config.max_net_steps))
         self.ledger = Ledger(config.data_dir)
